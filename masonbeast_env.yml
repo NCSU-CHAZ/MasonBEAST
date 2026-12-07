@@ -1,0 +1,17 @@
+name: /rsstu/users/k/kanarde/NASA-Sunnyverse/rmccune/conda/beast
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - python=3.12
+  - tensorflow
+  - pandas
+  - mat73
+  - rich
+  - pillow
+  - narwhals
+  - jupyter
+  - scikit-learn
+  - scipy
+  - matplotlib
+prefix: /rsstu/users/k/kanarde/NASA-Sunnyverse/rmccune/conda/beast
