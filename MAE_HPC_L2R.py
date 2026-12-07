@@ -1404,7 +1404,7 @@ def evaluate_on_test_timesteps(test_df, orig_test_df, modelsavepath, iterations=
 
 if __name__ == "__main__":
     # --- Update base_dir to match your HPC cluster's mount point ---
-    base_dir = "/gpfs_common/share03/kanarde/MasonBEAST"
+    base_dir = "/rsstu/users/k/kanarde/MasonBEAST"
 
     modelsavepath = os.path.join(base_dir, "data/trained_models/testing_standardization/dense1820/")
     savepath = os.path.join(base_dir, "data/testingtime1/testing_standardization/dense1820/")
