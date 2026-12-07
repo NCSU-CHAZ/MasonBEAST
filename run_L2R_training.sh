@@ -1,4 +1,4 @@
-cat << 'EOF' > run_L2R_MAE.sh
+cat << 'EOF' > run_L2R_training.sh
 #!/bin/bash
 #BSUB -J L2R_MAE_1820                 # Job name
 #BSUB -W 240                          # Wall clock time limit in MINUTES (240 = 4 hours)
