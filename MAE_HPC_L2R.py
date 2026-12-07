@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
+import matplotlib.colors as mcolors
 import seaborn as sns
 
 import numpy as np
@@ -141,7 +142,6 @@ def standardize_to_baseline(transect_data, start_x=200, target_baseline=0.0):
 
 
 def add_mean(ds_demeaned, avg_mwl):
-    # If avg_mwl has columns=Transects and rows=Timesteps
     if isinstance(avg_mwl, pd.DataFrame) and not isinstance(avg_mwl.index, pd.MultiIndex):
         mwl_by_tran = avg_mwl.T
         return ds_demeaned.add(mwl_by_tran, level="Transect", axis=0)
@@ -284,16 +284,19 @@ def define_L2R_functions():
         x_input = tf.concat([x_masked, mask], axis=-1)
         return x_input, x, mask, start, t_step
 
-    def prep_training(train_source_df, split_windows_idx, batch_size=16):
-        timesteps = sorted(split_windows_idx.keys())
-        n = len(timesteps)
-
-        train_end = int(n * 0.7)
-        val_end = int(n * 0.85)
-
-        train_time = timesteps[:train_end]
-        val_time = timesteps[train_end:val_end]
-        test_time = timesteps[val_end:]
+    def prep_training(train_source_df, split_windows_idx, batch_size=16, random_seed=42):
+        """
+        Receives the 90% training timesteps and randomly divides them into
+        88.9% train / 11.1% validation (= 80% train / 10% val of total dataset),
+        then shuffles training windows across batches.
+        """
+        timesteps = list(split_windows_idx.keys())
+        train_time, val_time = train_test_split(
+            timesteps,
+            train_size=(8.0 / 9.0),
+            random_state=random_seed,
+            shuffle=True
+        )
 
         def grab_windows(time_list):
             X, info = [], []
@@ -306,28 +309,30 @@ def define_L2R_functions():
 
         X_train, info_train = grab_windows(train_time)
         X_val, info_val = grab_windows(val_time)
-        X_test, info_test = grab_windows(test_time)
 
-        print(f"Window count --- Train: {len(X_train)}, Val: {len(X_val)}, Test: {len(X_test)}")
+        print(f"Window count (random split within 90% train slice) --- Train: {len(X_train)}, Val: {len(X_val)}")
 
-        def build_ds(X, info):
+        def build_ds(X, info, shuffle=False):
             if len(X) == 0:
                 print("0 windows found, non-nan segments are shorter than window size")
 
             starts = np.array([i['start'] for i in info])
             tsteps = np.array([i['timestep'] for i in info])
             ds = tf.data.Dataset.from_tensor_slices((X, starts, tsteps))
+
+            if shuffle and len(X) > 0:
+                ds = ds.shuffle(buffer_size=len(X), reshuffle_each_iteration=True)
+
             return (
                 ds.map(masking_layer, num_parallel_calls=tf.data.AUTOTUNE)
                 .batch(batch_size, drop_remainder=False)
                 .prefetch(tf.data.AUTOTUNE)
             )
 
-        train_ds = build_ds(X_train, info_train)
-        test_ds = build_ds(X_test, info_test)
-        val_ds = build_ds(X_val, info_val)
+        train_ds = build_ds(X_train, info_train, shuffle=True)
+        val_ds = build_ds(X_val, info_val, shuffle=False)
 
-        return train_ds, val_ds, test_ds
+        return train_ds, val_ds
 
     def window_split(start, stop, size, overlap):
         return [(i, i + size) for i in range(start, stop - size + 1, int(overlap))]
@@ -370,7 +375,7 @@ def define_L2R_functions():
                     )
                 )
 
-        # verbose=2 prints one clean line per epoch for SLURM logs
+        # verbose=2 prints one clean line per epoch for LSF/SLURM logs
         history = model.fit(
             train_ds,
             validation_data=val_ds,
@@ -533,10 +538,6 @@ def define_plotting_functions():
         stage_label="",
         sample_idx=0
     ):
-        """
-        Plots a single validation window's ground truth, unmasked input points,
-        and MAE prediction at a given epoch during training.
-        """
         os.makedirs(stage_dir, exist_ok=True)
 
         truth = y_true[sample_idx].flatten()
@@ -547,7 +548,6 @@ def define_plotting_functions():
 
         plt.figure(figsize=(10, 4))
 
-        # Shade masked gap regions
         is_gap = (m == 0.0)
         if np.any(is_gap):
             diff = np.diff(is_gap.astype(int))
@@ -765,16 +765,294 @@ def define_plotting_functions():
         plt.close()
         print(f"-> Successfully saved loss plot to: {filepath}")
 
+    def plot_hovmoller_comparison(
+        orig_transect_df,
+        recon_transect_df,
+        fill_stage_transect_df,
+        transect_id,
+        savepath,
+        tag="",
+        max_iterations=10
+    ):
+        """
+        Generates a 3-panel cross-shore space-time Hovmoller heatmap for a single transect:
+          1. Original Survey (gaps shown in white/gray)
+          2. Final Reconstructed Profile
+          3. Iteration-Filled Map (0 = original data, 1..N = iteration that filled the gap, NaN = unfilled)
+        """
+        os.makedirs(savepath, exist_ok=True)
+
+        orig_vals = orig_transect_df.values
+        recon_vals = recon_transect_df.values
+        stage_vals = fill_stage_transect_df.values
+
+        cross_shore = orig_transect_df.index.values
+        n_tsteps = orig_vals.shape[1]
+
+        # Shared elevation color limits
+        valid_elev = np.concatenate([
+            orig_vals[~np.isnan(orig_vals)],
+            recon_vals[~np.isnan(recon_vals)]
+        ])
+        vmin, vmax = (np.percentile(valid_elev, 2), np.percentile(valid_elev, 98)) if len(valid_elev) > 0 else (-1.0, 1.0)
+
+        fig, axes = plt.subplots(3, 1, figsize=(13, 11), sharex=True, sharey=True)
+
+        cmap_elev = plt.cm.viridis.copy()
+        cmap_elev.set_bad(color='#e0e0e0')
+
+        # Panel 1: Original Survey
+        im0 = axes[0].imshow(
+            orig_vals,
+            aspect='auto',
+            origin='upper',
+            extent=[0, n_tsteps, cross_shore[-1], cross_shore[0]],
+            cmap=cmap_elev,
+            vmin=vmin,
+            vmax=vmax
+        )
+        axes[0].set_title(f"Transect {transect_id} ({tag}) — Original Survey (Gray = Missing Data)", fontweight='bold')
+        axes[0].set_ylabel("Cross-Shore Index")
+        fig.colorbar(im0, ax=axes[0], pad=0.01, label="Elevation (m)")
+
+        # Panel 2: Final Reconstructed Survey
+        im1 = axes[1].imshow(
+            recon_vals,
+            aspect='auto',
+            origin='upper',
+            extent=[0, n_tsteps, cross_shore[-1], cross_shore[0]],
+            cmap=cmap_elev,
+            vmin=vmin,
+            vmax=vmax
+        )
+        axes[1].set_title(f"Transect {transect_id} ({tag}) — Final Reconstructed Profile", fontweight='bold')
+        axes[1].set_ylabel("Cross-Shore Index")
+        fig.colorbar(im1, ax=axes[1], pad=0.01, label="Elevation (m)")
+
+        # Panel 3: Iteration-Filled Map (0 = Original, 1..max_iterations = Iteration filled, NaN = Still Unfilled)
+        cmap_iter = plt.cm.plasma.copy()
+        cmap_iter.set_under(color='#d9d9d9')  # 0 = Original observed data
+        cmap_iter.set_bad(color='#2b2b2b')    # NaN = Unfilled gap
+
+        im2 = axes[2].imshow(
+            stage_vals,
+            aspect='auto',
+            origin='upper',
+            extent=[0, n_tsteps, cross_shore[-1], cross_shore[0]],
+            cmap=cmap_iter,
+            vmin=0.5,
+            vmax=max_iterations + 0.5
+        )
+        axes[2].set_title(
+            f"Transect {transect_id} ({tag}) — Gap-Fill Stage Map (Light Gray = Original, Dark = Unfilled)",
+            fontweight='bold'
+        )
+        axes[2].set_ylabel("Cross-Shore Index")
+        axes[2].set_xlabel("Timestep Index")
+        cbar2 = fig.colorbar(im2, ax=axes[2], pad=0.01, ticks=range(1, max_iterations + 1))
+        cbar2.set_label("Iteration Filled")
+
+        plt.tight_layout()
+        safe_id = str(transect_id).replace("/", "_")
+        out_file = os.path.join(savepath, f"hovmoller_{tag}_transect_{safe_id}.png")
+        plt.savefig(out_file, dpi=250, bbox_inches='tight')
+        plt.close()
+        print(f"-> Saved Hovmoller heatmap to: {out_file}")
+
+    def plot_cross_shore_error_and_variance(
+        orig_df,
+        recon_df,
+        modelsavepath,
+        reconstruct_fn,
+        Denoise_cls,
+        savepath,
+        iterations=10,
+        tag="test_10pct"
+    ):
+        """
+        Plots a 3-panel cross-shore diagnostic profile (X-axis = Cross-Shore Index):
+          1. Data Coverage (%): Original vs. Final Reconstructed valid point percentage
+          2. Elevation Variance / Std Dev (m): Original vs. Reconstructed temporal std dev
+          3. Cross-Shore Reconstruction RMSE (m): Evaluated by masking valid windows on the
+             test profiles so spatial error across the beach face & surf zone is quantified.
+        """
+        os.makedirs(savepath, exist_ok=True)
+
+        # Group by CrossShore index across all transects and timesteps
+        orig_cs = orig_df.groupby(level="CrossShore")
+        recon_cs = recon_df.groupby(level="CrossShore")
+
+        cross_shore_idx = orig_cs.mean().index.values
+
+        # 1. Coverage (%)
+        orig_cov = orig_df.notna().groupby(level="CrossShore").mean().mean(axis=1).values * 100.0
+        recon_cov = recon_df.notna().groupby(level="CrossShore").mean().mean(axis=1).values * 100.0
+
+        # 2. Temporal Standard Deviation across cross-shore positions
+        orig_std = orig_df.std(axis=1).groupby(level="CrossShore").mean().values
+        recon_std = recon_df.std(axis=1).groupby(level="CrossShore").mean().values
+
+        # 3. Cross-Shore RMSE profile using controlled gap-masking on valid test segments
+        # (Does NOT alter recon_df; purely computes spatial RMSE along CrossShore)
+        rng = np.random.default_rng(42)
+        synth_masked_df = orig_df.copy()
+        eval_mask = np.zeros(orig_df.shape, dtype=bool)
+
+        vals = synth_masked_df.values
+        n_rows, n_cols = vals.shape
+        for c in range(n_cols):
+            valid_rows = np.where(~np.isnan(vals[:, c]))[0]
+            if len(valid_rows) > 30:
+                # Mask a contiguous 15-point block inside valid observations
+                start_pick = rng.choice(valid_rows[:-15])
+                block = np.arange(start_pick, min(start_pick + 15, n_rows))
+                actual_valid = block[~np.isnan(vals[block, c])]
+                vals[actual_valid, c] = np.nan
+                eval_mask[actual_valid, c] = True
+
+        current_eval_df = synth_masked_df.copy()
+        current_eval_mask = (~np.isnan(current_eval_df)).astype(float)
+
+        for it in range(1, iterations + 1):
+            mpath = os.path.join(modelsavepath, f"it{it}_L2R_MAE.keras")
+            if not os.path.exists(mpath):
+                break
+            m = tf.keras.models.load_model(mpath, custom_objects={"Denoise": Denoise_cls})
+            current_eval_df = reconstruct_fn(
+                model=m,
+                current_df=current_eval_df,
+                active_mask_df=current_eval_mask,
+                window_size=m.window_size,
+                stride=5
+            )
+            current_eval_df.index = orig_df.index
+            current_eval_mask = (~np.isnan(current_eval_df)).astype(float)
+            del m
+            tf.keras.backend.clear_session()
+            gc.collect()
+
+        sq_err = (current_eval_df.values - orig_df.values) ** 2
+        sq_err[~eval_mask] = np.nan
+        sq_err_df = pd.DataFrame(sq_err, index=orig_df.index, columns=orig_df.columns)
+        cs_rmse = np.sqrt(sq_err_df.groupby(level="CrossShore").mean().mean(axis=1).values)
+
+        # Plot 3-panel Cross-Shore Profile
+        fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+
+        # Top: Coverage
+        axes[0].plot(cross_shore_idx, orig_cov, color='#1f77b4', linewidth=2, label='Original Coverage (%)')
+        axes[0].plot(cross_shore_idx, recon_cov, color='deeppink', linewidth=2, label='Reconstructed Coverage (%)')
+        axes[0].set_ylabel("Valid Data (%)")
+        axes[0].set_ylim(0, 105)
+        axes[0].set_title(f"Cross-Shore Coverage, Variance & Error Profile ({tag})", fontsize=13, fontweight='bold')
+        axes[0].grid(True, linestyle=':', alpha=0.6)
+        axes[0].legend(loc='lower left')
+
+        # Middle: Elevation Variance / Std Dev
+        axes[1].plot(cross_shore_idx, orig_std, color='#1f77b4', linewidth=2, label='Original Elevation Std Dev (m)')
+        axes[1].plot(cross_shore_idx, recon_std, color='deeppink', linestyle='--', linewidth=2, label='Reconstructed Elevation Std Dev (m)')
+        axes[1].set_ylabel("Std Dev (m)")
+        axes[1].grid(True, linestyle=':', alpha=0.6)
+        axes[1].legend(loc='upper right')
+
+        # Bottom: Cross-Shore RMSE
+        axes[2].plot(cross_shore_idx, cs_rmse, color='#d62728', linewidth=2, label='Cross-Shore RMSE (m)')
+        axes[2].fill_between(cross_shore_idx, 0, cs_rmse, color='#d62728', alpha=0.15)
+        axes[2].set_ylabel("RMSE (m)")
+        axes[2].set_xlabel("Cross-Shore Index")
+        axes[2].grid(True, linestyle=':', alpha=0.6)
+        axes[2].legend(loc='upper right')
+
+        plt.tight_layout()
+        out_file = os.path.join(savepath, f"cross_shore_error_variance_{tag}.png")
+        plt.savefig(out_file, dpi=250, bbox_inches='tight')
+        plt.close()
+        print(f"-> Saved cross-shore error & variance profile to: {out_file}")
+
+    def plot_heldout_transect_profiles(
+        orig_full_transect_df,
+        recon_full_transect_df,
+        transect_id,
+        savepath,
+        n_snapshots=6
+    ):
+        """
+        Plots multi-timestep profile snapshots for a transect that was completely held out
+        of training, showing the real filled gaps (NO synthetic masking).
+        """
+        os.makedirs(savepath, exist_ok=True)
+
+        n_tsteps = orig_full_transect_df.shape[1]
+        # Pick timesteps that actually had gaps filled
+        orig_vals = orig_full_transect_df.values
+        recon_vals = recon_full_transect_df.values
+        gap_counts_per_t = np.sum(np.isnan(orig_vals[200:, :]) & ~np.isnan(recon_vals[200:, :]), axis=0)
+        candidate_t = np.where(gap_counts_per_t > 0)[0]
+
+        if len(candidate_t) == 0:
+            selected_t = np.linspace(0, n_tsteps - 1, min(n_snapshots, n_tsteps), dtype=int)
+        else:
+            idx_picks = np.linspace(0, len(candidate_t) - 1, min(n_snapshots, len(candidate_t)), dtype=int)
+            selected_t = candidate_t[idx_picks]
+
+        cols = 2
+        rows = int(np.ceil(len(selected_t) / cols))
+        fig, axes = plt.subplots(rows, cols, figsize=(14, 3.8 * rows), sharex=True)
+        axes = np.array(axes).reshape(-1)
+        x_coords = np.arange(orig_vals.shape[0])
+
+        for ax_idx, t_idx in enumerate(selected_t):
+            ax = axes[ax_idx]
+            y_orig = orig_vals[:, t_idx]
+            y_recon = recon_vals[:, t_idx]
+
+            # Highlight real natural gaps on lower beach (index >= 200)
+            is_gap = np.isnan(y_orig)
+            is_gap[:200] = False
+            if np.any(is_gap):
+                diff = np.diff(is_gap.astype(int))
+                g_starts = np.where(diff == 1)[0] + 1
+                g_ends = np.where(diff == -1)[0] + 1
+                if is_gap[0]:
+                    g_starts = np.insert(g_starts, 0, 0)
+                if is_gap[-1]:
+                    g_ends = np.append(g_ends, len(is_gap) - 1)
+                for g_i, (gs, ge) in enumerate(zip(g_starts, g_ends)):
+                    ax.axvspan(gs, ge, color='gray', alpha=0.25, label='Natural Gap' if g_i == 0 else "")
+
+            ax.plot(x_coords, y_recon, color='deeppink', linewidth=2.0, label='MAE Filled Profile')
+            ax.plot(x_coords, y_orig, color='#1f77b4', linewidth=1.5, alpha=0.8, label='Original Survey')
+            ax.axvline(x=200, color='black', linestyle=':', alpha=0.5)
+            ax.set_title(f"Timestep {t_idx} (Filled {gap_counts_per_t[t_idx]} pts)")
+            ax.set_ylabel("Elevation (m)")
+            ax.grid(True, linestyle=':', alpha=0.5)
+            if ax_idx == 0:
+                ax.legend(loc='lower left', fontsize=9)
+
+        for unused_ax in axes[len(selected_t):]:
+            unused_ax.axis('off')
+
+        fig.suptitle(f"Held-Out Transect {transect_id} — Natural Gap Reconstruction (No Synthetic Masking)", fontsize=14, fontweight='bold')
+        plt.tight_layout()
+        safe_id = str(transect_id).replace("/", "_")
+        out_file = os.path.join(savepath, f"heldout_transect_{safe_id}_filled_profiles.png")
+        plt.savefig(out_file, dpi=250, bbox_inches='tight')
+        plt.close()
+        print(f"-> Saved held-out transect profile snapshots to: {out_file}")
+
     return {
         "plot_training_window_recon": plot_training_window_recon,
         "reeval_and_hist": reeval_and_hist,
         "save_stage_video_animation": save_stage_video_animation,
         "save_stage_loss_plot": save_stage_loss_plot,
+        "plot_hovmoller_comparison": plot_hovmoller_comparison,
+        "plot_cross_shore_error_and_variance": plot_cross_shore_error_and_variance,
+        "plot_heldout_transect_profiles": plot_heldout_transect_profiles,
     }
 
 
 # ==========================================
-# 4. UNPACK TOOLS & DEFINE ITERATIVE TRAINER
+# 4. UNPACK TOOLS, TRAINER & EVALUATORS
 # ==========================================
 
 L2R_tools = define_L2R_functions()
@@ -790,6 +1068,9 @@ plot_training_window_recon = plot_tools["plot_training_window_recon"]
 reeval_and_hist = plot_tools["reeval_and_hist"]
 save_stage_video_animation = plot_tools["save_stage_video_animation"]
 save_stage_loss_plot = plot_tools["save_stage_loss_plot"]
+plot_hovmoller_comparison = plot_tools["plot_hovmoller_comparison"]
+plot_cross_shore_error_and_variance = plot_tools["plot_cross_shore_error_and_variance"]
+plot_heldout_transect_profiles = plot_tools["plot_heldout_transect_profiles"]
 
 
 def train_MAE(
@@ -802,6 +1083,8 @@ def train_MAE(
     avg_mwl,
     savepath,
     modelsavepath,
+    train_frac=0.90,
+    random_seed=42,
     initialmodel=None,
     start_iteration=1,
     initial_ds=None
@@ -809,7 +1092,7 @@ def train_MAE(
     os.makedirs(savepath, exist_ok=True)
     os.makedirs(modelsavepath, exist_ok=True)
 
-    # Grab subset of training data from the transect ds
+    # 1. Spatial selection: grab transects within [start_col, end_col]
     if isinstance(num_training, (list, tuple)) and len(num_training) == 2:
         start_col = float(num_training[0])
         end_col = float(num_training[1])
@@ -821,31 +1104,62 @@ def train_MAE(
         t_names = ds.index.get_level_values(0)
         row_nums = np.array([extract_transect_num(t) for t in t_names])
         mask = (row_nums >= start_col) & (row_nums <= end_col)
-        training_ds = ds[mask].copy()
+        selected_ds = ds[mask].copy()
     else:
-        training_ds = ds.copy()
+        selected_ds = ds.copy()
 
-    if training_ds.empty or training_ds.shape[1] == 0:
+    if selected_ds.empty or selected_ds.shape[1] == 0:
         raise ValueError(f"No valid transects in range {num_training}")
 
-    # Exclude any specified transect(s) from the 'Transect' index level
-    exclude_list = exclude_tran if isinstance(exclude_tran, list) else [exclude_tran]
-    all_transects = training_ds.index.get_level_values("Transect").unique()
-    to_drop = [
-        t for t in all_transects
-        if any(str(ex) in str(t) for ex in exclude_list)
-    ]
-    if to_drop:
-        print(f"Excluding transects from training: {to_drop}")
-        training_ds = training_ds.drop(index=to_drop, level="Transect")
+    # Exclude any specified transect(s) (pass [] or None to include all, e.g., 7.3)
+    if exclude_tran:
+        exclude_list = exclude_tran if isinstance(exclude_tran, list) else [exclude_tran]
+        exclude_list = [ex for ex in exclude_list if ex not in (None, "")]
+        if exclude_list:
+            all_transects = selected_ds.index.get_level_values("Transect").unique()
+            to_drop = [
+                t for t in all_transects
+                if any(str(ex) in str(t) for ex in exclude_list)
+            ]
+            if to_drop:
+                print(f"Excluding transects: {to_drop}")
+                selected_ds = selected_ds.drop(index=to_drop, level="Transect")
 
-    # If starting with a saved model previously trained
+    included_transects = selected_ds.index.get_level_values("Transect").unique().tolist()
+    print("Included transects:", included_transects)
+
+    # Identify transects completely held out of training (outside [-12, 16.3] or excluded)
+    all_available_transects = ds.index.get_level_values("Transect").unique().tolist()
+    heldout_transects_list = [t for t in all_available_transects if t not in included_transects]
+    print("Held-out transects (not used in training):", heldout_transects_list)
+
+    # 2. Random temporal split: 90% of timesteps for training, 10% held out for testing
+    all_timesteps = list(selected_ds.columns)
+    train_cols, test_cols = train_test_split(
+        all_timesteps,
+        train_size=train_frac,
+        random_state=random_seed,
+        shuffle=True
+    )
+
+    col_order = {col: idx for idx, col in enumerate(selected_ds.columns)}
+    train_cols = sorted(train_cols, key=lambda c: col_order[c])
+    test_cols = sorted(test_cols, key=lambda c: col_order[c])
+
+    print(
+        f"Random timestep split (range {num_training}, seed={random_seed}): "
+        f"{len(train_cols)} train timesteps ({train_frac:.0%}), "
+        f"{len(test_cols)} held-out test timesteps ({1 - train_frac:.0%})"
+    )
+
+    training_ds = selected_ds[train_cols].copy()
+    test_ds_heldout = selected_ds[test_cols].copy()
+
     if initial_ds is not None:
         current_dataset = initial_ds.copy()
     else:
         current_dataset = training_ds.copy()
 
-    # Model loading if given
     resume_model = None
     if initialmodel is not None:
         if isinstance(initialmodel, tf.keras.Model):
@@ -855,35 +1169,39 @@ def train_MAE(
             raise ValueError("model given not valid")
 
     active_mask = (~np.isnan(current_dataset)).astype(float)
+
+    # Track which iteration filled each cell (0 = originally present, 1..N = iteration filled, NaN = unfilled)
+    train_fill_stage = pd.DataFrame(
+        np.where(active_mask.values == 1.0, 0.0, np.nan),
+        index=current_dataset.index,
+        columns=current_dataset.columns
+    )
+
     historical_stages_zoo = {}
     pipeline_history = {}
     current_window_size = window_size
 
-    # Iterative training
+    # 3. Iterative training over the randomly selected 90% training timesteps
     for iteration in range(start_iteration, iterations + 1):
         current_mode = None
         stage_name = f"stage_{iteration}_size_{current_window_size}"
         iter_label = f"iteration{iteration}_{stage_name}"
         print(f"\n--- Iteration {iteration}/{iterations} | Window Size: {current_window_size} ---")
 
-        # Map of continuous segments in transect for training
         current_windows_idx = find_windows_of_data(
             training_ds,
             window_size=current_window_size,
             overlap_stride=int(current_window_size // 2)
         )
 
-        # Prep alongshore transect windows of given size
         print("prepping training data")
-        tf_train, tf_val, tf_test = prep_training(
+        tf_train, tf_val = prep_training(
             train_source_df=training_ds,
             split_windows_idx=current_windows_idx,
-            batch_size=16
+            batch_size=16,
+            random_seed=random_seed
         )
-        print("train shape:", tf_train.element_spec)
-        print("val shape:", tf_val.element_spec)
 
-        # Train model + save validation window reconstruction snapshots during training
         print("training model")
         trained_model, history = run_MAE(
             window_size=current_window_size,
@@ -898,8 +1216,7 @@ def train_MAE(
         )
         resume_model = None
 
-        # Reconstruct transect
-        print("reconstructing")
+        print("reconstructing training timesteps")
         reconstructed_df = reconstruct_ds_with_MAE(
             model=trained_model,
             current_df=current_dataset,
@@ -908,13 +1225,13 @@ def train_MAE(
             stride=5
         )
         reconstructed_df.index = current_dataset.index
-        print("shape (pts x tsteps):", reconstructed_df.shape)
-        print("unique transects:", reconstructed_df.index.get_level_values(0).unique().tolist())
 
-        # Store results
+        # Record newly filled cells in train_fill_stage
+        newly_filled = np.isnan(train_fill_stage.values) & (~np.isnan(reconstructed_df.values))
+        train_fill_stage.values[newly_filled] = float(iteration)
+
         historical_stages_zoo[stage_name] = reconstructed_df.copy()
 
-        # 1. Plot learning curve for this iteration
         print("plotting error and loss")
         save_stage_loss_plot(
             history=history,
@@ -930,13 +1247,12 @@ def train_MAE(
             "dataset_after_stage": reconstructed_df.copy()
         }
 
-        # 2. Save reconstruction animations for sample transect
         all_id = reconstructed_df.index.get_level_values(0).unique()
         sample_transect_id = all_id[0]
         print(f"video of reconstruction at sample transect {sample_transect_id}")
 
-        orig_full_mean_df = ds_orig
-        recon_mean_df = add_mean(reconstructed_df, avg_mwl=avg_mwl)
+        orig_full_mean_df = ds_orig[train_cols]
+        recon_mean_df = add_mean(reconstructed_df, avg_mwl=avg_mwl.loc[train_cols])
         save_stage_video_animation(
             orig_df=orig_full_mean_df.xs(sample_transect_id),
             recon_df=recon_mean_df.xs(sample_transect_id),
@@ -947,7 +1263,7 @@ def train_MAE(
             filename_prefix=f'tran_{sample_transect_id}_full_profile_w_dune'
         )
         save_stage_video_animation(
-            orig_df=ds.xs(sample_transect_id),
+            orig_df=training_ds.xs(sample_transect_id),
             recon_df=reconstructed_df.xs(sample_transect_id),
             window_size=current_window_size,
             stage_dir=savepath,
@@ -956,11 +1272,9 @@ def train_MAE(
             filename_prefix=f'tran_{sample_transect_id}_demeaned_profile_no_dune'
         )
 
-        # Update dataset and mask for next iteration
         current_dataset = reconstructed_df
         active_mask = (~np.isnan(current_dataset)).astype(float)
 
-        # 3. Plot gap histogram on EVERY reconstruction iteration
         floor = current_window_size + 10
         current_mode = reeval_and_hist(
             active_mask_df=active_mask,
@@ -972,7 +1286,6 @@ def train_MAE(
         )
         plt.close('all')
 
-        # Update window size for next iteration
         if iteration < iterations:
             if current_mode is not None:
                 if current_mode <= current_window_size:
@@ -982,22 +1295,107 @@ def train_MAE(
             else:
                 current_window_size = current_window_size + 15
 
-        # Save model checkpoint
         modelname = f"it{iteration}_L2R_MAE"
         modelpath = os.path.join(modelsavepath, f"{modelname}.keras")
         trained_model.save(modelpath)
         print(f"trained model saved to: {modelpath}")
         print(f"iteration {iteration} done, next window size: {current_window_size}")
 
-        # Free memory before next iteration
         del trained_model
         del tf_train
         del tf_val
-        del tf_test
         tf.keras.backend.clear_session()
         gc.collect()
 
-    return current_dataset, pipeline_history, historical_stages_zoo, current_window_size
+    # 4. Generate Space-Time Hovmoller Heatmaps for training transects
+    hov_dir = os.path.join(savepath, "hovmoller_plots")
+    for t_id in included_transects:
+        plot_hovmoller_comparison(
+            orig_transect_df=training_ds.xs(t_id),
+            recon_transect_df=current_dataset.xs(t_id),
+            fill_stage_transect_df=train_fill_stage.xs(t_id),
+            transect_id=t_id,
+            savepath=hov_dir,
+            tag="train_90pct",
+            max_iterations=iterations
+        )
+
+    return (
+        current_dataset,
+        test_ds_heldout,
+        heldout_transects_list,
+        pipeline_history,
+        historical_stages_zoo,
+        current_window_size
+    )
+
+
+def evaluate_on_test_timesteps(test_df, orig_test_df, modelsavepath, iterations=10, stride=5, savepath=None):
+    """
+    Applies the saved iterative L2R MAE models sequentially to the held-out 10% test timesteps,
+    then generates Hovmoller heatmaps and the Cross-Shore Error & Variance profile.
+    """
+    print("\n==========================================")
+    print("EVALUATING ON HELD-OUT 10% TEST TIMESTEPS")
+    print("==========================================")
+
+    current_test_df = test_df.copy()
+    test_mask = (~np.isnan(current_test_df)).astype(float)
+    test_fill_stage = pd.DataFrame(
+        np.where(test_mask.values == 1.0, 0.0, np.nan),
+        index=current_test_df.index,
+        columns=current_test_df.columns
+    )
+
+    for iteration in range(1, iterations + 1):
+        modelpath = os.path.join(modelsavepath, f"it{iteration}_L2R_MAE.keras")
+        if not os.path.exists(modelpath):
+            print(f"Stopping test evaluation: {modelpath} not found.")
+            break
+
+        model = tf.keras.models.load_model(modelpath, custom_objects={"Denoise": Denoise})
+        ws = model.window_size
+        print(f"Test Eval | Iteration {iteration}/{iterations} (window_size={ws})")
+
+        current_test_df = reconstruct_ds_with_MAE(
+            model=model,
+            current_df=current_test_df,
+            active_mask_df=test_mask,
+            window_size=ws,
+            stride=stride
+        )
+        current_test_df.index = test_df.index
+
+        newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
+        test_fill_stage.values[newly_filled] = float(iteration)
+        test_mask = (~np.isnan(current_test_df)).astype(float)
+
+        del model
+        tf.keras.backend.clear_session()
+        gc.collect()
+
+    if savepath is not None:
+        os.makedirs(savepath, exist_ok=True)
+        pkl_out = os.path.join(savepath, "test_10pct_reconstructed.pkl")
+        csv_out = os.path.join(savepath, "test_10pct_reconstructed.csv")
+        current_test_df.to_pickle(pkl_out)
+        current_test_df.to_csv(csv_out)
+        print(f"Saved held-out 10% test reconstructions to:\n  {pkl_out}\n  {csv_out}")
+
+        # Generate Cross-Shore Error & Variance Profile on the 10% test timesteps
+        plot_cross_shore_error_and_variance(
+            orig_df=orig_test_df,
+            recon_df=current_test_df,
+            modelsavepath=modelsavepath,
+            reconstruct_fn=reconstruct_ds_with_MAE,
+            Denoise_cls=Denoise,
+            savepath=savepath,
+            iterations=iterations,
+            tag="test_10pct"
+        )
+
+    return current_test_df
+
 
 
 # ==========================================
@@ -1006,7 +1404,7 @@ def train_MAE(
 
 if __name__ == "__main__":
     # --- Update base_dir to match your HPC cluster's mount point ---
-    base_dir = "/projects/kanarde/MasonBEAST"
+    base_dir = "/gpfs_common/share03/kanarde/MasonBEAST"
 
     modelsavepath = os.path.join(base_dir, "data/trained_models/testing_standardization/dense1820/")
     savepath = os.path.join(base_dir, "data/testingtime1/testing_standardization/dense1820/")
@@ -1029,15 +1427,30 @@ if __name__ == "__main__":
 
     avg_mwl1820 = pd.DataFrame(mean_dict)
 
-    # Run iterative L2R MAE training
-    recon_df, history, zoo, fnal_ws = train_MAE(
+    # 1. Train on random 90% of timesteps across all transects in [-12, 16.3] (including 7.3)
+    recon_train_df, test_ds_heldout, heldout_transects_list, history, zoo, fnal_ws = train_MAE(
         ds=ds1820_demeaned,
         ds_orig=sorted_1820,
-        exclude_tran="7.3",
+        exclude_tran=[],          # Include transect 7.3
         num_training=[-12, 16.3],
         iterations=10,
         window_size=10,
         avg_mwl=avg_mwl1820,
         savepath=savepath,
         modelsavepath=modelsavepath,
+        train_frac=0.90,          # Random 90% timesteps train, 10% timesteps test
+        random_seed=42,
+    )
+
+    # Save the 90% training reconstruction
+    recon_train_df.to_pickle(os.path.join(savepath, "train_90pct_reconstructed.pkl"))
+
+    # 2. Reconstruct the held-out 10% test timesteps + plot Cross-Shore Error & Variance profile
+    recon_test_df = evaluate_on_test_timesteps(
+        test_df=test_ds_heldout,
+        orig_test_df=test_ds_heldout,
+        modelsavepath=modelsavepath,
+        iterations=10,
+        stride=5,
+        savepath=savepath
     )
