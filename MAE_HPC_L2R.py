@@ -145,8 +145,8 @@ def standardize_to_baseline(transect_data, start_x=200, target_baseline=0.0):
 
 def add_mean(ds_demeaned, avg_mwl):
     if isinstance(avg_mwl, pd.DataFrame) and not isinstance(avg_mwl.index, pd.MultiIndex):
-        mwl_by_tran = avg_mwl.T
-        return ds_demeaned.add(mwl_by_tran, level="Transect", axis=0)
+        mwl_by_tran = avg_mwl.T.reindex(ds_demeaned.index, level="Transect")
+        return ds_demeaned + mwl_by_tran
 
     return ds_demeaned.add(avg_mwl, axis=0)
 
@@ -173,6 +173,7 @@ def define_L2R_functions():
             self.dec_flat = layers.Flatten()
             self.dec_dense = layers.Dense(window_size, activation='sigmoid')
             self.dec_reshape = layers.Reshape((window_size, 1))
+            self.build((None, window_size, 2))
 
         def call(self, x):
             x = self.enc_conv1(x)
@@ -1195,7 +1196,10 @@ def train_MAE(
             window_size=current_window_size,
             overlap_stride=int(current_window_size // 2)
         )
-
+        if sum(len(v) for v in current_windows_idx.values()) == 0:
+            print(f"No valid training windows left for window_size={current_window_size}; stopping iterations early.")
+            break
+        
         print("prepping training data")
         tf_train, tf_val = prep_training(
             train_source_df=training_ds,
@@ -1371,8 +1375,12 @@ def evaluate_on_test_timesteps(test_df, orig_test_df, modelsavepath, iterations=
         )
         current_test_df.index = test_df.index
 
+        #newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
+        #test_fill_stage.values[newly_filled] = float(iteration)
         newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
-        test_fill_stage.values[newly_filled] = float(iteration)
+        stage_arg = test_fill_stage.to_numpy(copy=True)
+        stage_arg[newly_filled] = float(iteration)
+        test_fill_stage = pd.DataFrame(stage_arg, index=test_fill_stage.index, columns=test_fill_stage.columns)
         test_mask = (~np.isnan(current_test_df)).astype(float)
 
         del model
