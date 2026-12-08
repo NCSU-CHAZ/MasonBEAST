@@ -1,5 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=L2R_MAE_1820_GPU
+#SBATCH --mail-user=bagaenzl@ncsu.edu
+#SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --time=02:00:00
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8

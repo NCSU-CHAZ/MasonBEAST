@@ -1376,7 +1376,9 @@ def evaluate_on_test_timesteps(test_df, orig_test_df, modelsavepath, iterations=
         current_test_df.index = test_df.index
 
         #newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
-        #test_fill_stage.values[newly_filled] = float(iteration)
+        #stage_arg = test_fill_stage.to_numpy(copy=True)
+        stage_arg[newly_filled] = float(iteration)
+        test_fill_stage = pd.DataFrame(stage_arg, index=test_fill_stage.index, columns=test_fill_stage.columns)
         newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
         stage_arg = test_fill_stage.to_numpy(copy=True)
         stage_arg[newly_filled] = float(iteration)
