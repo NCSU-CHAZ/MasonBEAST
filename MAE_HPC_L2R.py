@@ -24,6 +24,8 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score
 from sklearn.model_selection import train_test_split
 
 import tensorflow as tf
+tf.config.threading.set_intra_op_parallelism_threads(8)
+tf.config.threading.set_inter_op_parallelism_threads(2)
 import keras
 from tensorflow.keras import layers, losses
 from tensorflow.keras.models import Model
@@ -1228,7 +1230,10 @@ def train_MAE(
 
         # Record newly filled cells in train_fill_stage
         newly_filled = np.isnan(train_fill_stage.values) & (~np.isnan(reconstructed_df.values))
-        train_fill_stage.values[newly_filled] = float(iteration)
+        #train_fill_stage.values[newly_filled] = float(iteration)
+        stage_arg=train_fill_stage.to_numpy(copy=True)
+        stage_arg[newly_filled]=float(iteration)
+        train_fill_stage=pd.DataFrame(stage_arg,index=train_fill_stage.index,columns=train_fill_stage.columns)
 
         historical_stages_zoo[stage_name] = reconstructed_df.copy()
 

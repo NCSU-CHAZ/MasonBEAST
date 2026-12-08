@@ -16,6 +16,17 @@ eval "$(conda shell.bash hook)"
 echo "Activating conda environment..."
 conda activate /share/kanarde/$USER/conda_envs/masonbeast_env
 
+# lock tensor flow to cores 
+export OMP_NUM_THREADS=8
+export MKL_NUM_THREADS=8
+export OPENBLAS_NUM_THREADS=8
+export TF_NUM_INTRAOP_THREADS=8
+export TF_NUM_INTEROP_THREADS=2
+
+# Keep Matplotlib/Keras caches out of /home quota
+export MPLCONFIGDIR=/tmp/$USER/mpl_cache
+mkdir -p $MPLCONFIGDIR
+
 echo "Job started on $(hostname) at $(date)"
 
 # Ensure the filename below matches your actual .py script in this directory
