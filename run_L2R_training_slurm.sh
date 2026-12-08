@@ -16,6 +16,9 @@ module load conda
 eval "$(conda shell.bash hook)"
 conda activate /share/kanarde/$USER/conda_envs/masonbeast_env
 
+# Ensure Conda's newer libstdc++.so.6 overrides /lib64/libstdc++.so.6
+export LD_LIBRARY_PATH=/share/kanarde/$USER/conda_envs/masonbeast_env/lib:$LD_LIBRARY_PATH
+
 # Match CPU threads to --cpus-per-task & keep caches out of /home quota
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
 export MKL_NUM_THREADS=$SLURM_CPUS_PER_TASK
