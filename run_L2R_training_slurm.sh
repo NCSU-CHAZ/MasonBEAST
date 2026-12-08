@@ -1,4 +1,3 @@
-
 #!/bin/bash
 #SBATCH --job-name=L2R_MAE_1820_GPU
 #SBATCH --time=02:00:00
