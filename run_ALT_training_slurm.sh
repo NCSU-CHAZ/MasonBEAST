@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=24G
 #SBATCH --partition=gpu
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:l40:1
 #SBATCH --output=logs/ALT_MAE_%j.out
 #SBATCH --error=logs/ALT_MAE_%j.err
 
