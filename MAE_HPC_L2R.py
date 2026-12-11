@@ -404,11 +404,13 @@ def define_L2R_functions():
             full_recon = np.zeros_like(x_1dim)
             counts = np.zeros_like(x_1dim)
 
+            batch_inputs = []
+            batch_meta = []
+
             for start in range(0, transect_pts - window_size + 1, stride):
                 end = start + window_size
                 window_data = np.nan_to_num(x_1dim[start:end])
                 window_mask = mask_1dim[start:end]
-                combined_input = np.stack([window_data, window_mask], axis=-1).reshape(1, window_size, 2)
 
                 is_already_full = np.all(window_mask == 1.0)
                 has_gap_inside = np.any(window_mask == 0.0)
@@ -442,10 +444,16 @@ def define_L2R_functions():
                     is_bounded = both_sides_bounded or has_bounds
 
                     if has_any_local_context and is_bounded:
-                        model_recon = model.predict(combined_input, verbose=0).flatten()
-                        recon_window = np.where(window_mask == 1.0, window_data, model_recon)
-                        full_recon[start:end] = np.nansum([full_recon[start:end], recon_window], axis=0)
-                        counts[start:end] += (window_mask == 0.0).astype(float)
+                        batch_inputs.append(np.stack([window_data, window_mask], axis=-1))
+                        batch_meta.append((start, end, window_data, window_mask))
+
+            if batch_inputs:
+                batch_arr = np.asarray(batch_inputs, dtype=np.float32)
+                batch_preds = model(batch_arr, training=False).numpy().reshape(len(batch_inputs), window_size)
+                for (start, end, window_data, window_mask), model_recon in zip(batch_meta, batch_preds):
+                    recon_window = np.where(window_mask == 1.0, window_data, model_recon)
+                    full_recon[start:end] = np.nansum([full_recon[start:end], recon_window], axis=0)
+                    counts[start:end] += (window_mask == 0.0).astype(float)
 
             raw_prediction = np.divide(
                 full_recon, counts, out=np.full_like(full_recon, np.nan), where=counts > 0

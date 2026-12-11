@@ -426,6 +426,9 @@ def define_ALT_functions():
                 if direction == 'right2left'
                 else range(0, transect_pts - window_size + 1, stride)
             )
+            batch_inputs = []
+            batch_meta = []
+
             for start in start_range:
                 end = start + window_size
                 window_data = np.nan_to_num(x_1dim[start:end])
@@ -436,7 +439,6 @@ def define_ALT_functions():
                 else:
                     pred_window_data = window_data
                     pred_window_mask = window_mask
-                combined_input = np.stack([pred_window_data, pred_window_mask], axis=-1).reshape(1, window_size, 2)
 
                 is_already_full = np.all(window_mask == 1.0)
                 has_gap_inside = np.any(window_mask == 0.0)
@@ -470,12 +472,18 @@ def define_ALT_functions():
                     is_bounded = both_sides_bounded or has_bounds
 
                     if has_any_local_context and is_bounded:
-                        model_recon = model.predict(combined_input, verbose=0).flatten()
-                        if direction == 'right2left':
-                            model_recon = np.flip(model_recon)
-                        recon_window = np.where(window_mask == 1.0, window_data, model_recon)
-                        full_recon[start:end] = np.nansum([full_recon[start:end], recon_window], axis=0)
-                        counts[start:end] += (window_mask == 0.0).astype(float)
+                        batch_inputs.append(np.stack([pred_window_data, pred_window_mask], axis=-1))
+                        batch_meta.append((start, end, window_data, window_mask))
+
+            if batch_inputs:
+                batch_arr = np.asarray(batch_inputs, dtype=np.float32)
+                batch_preds = model(batch_arr, training=False).numpy().reshape(len(batch_inputs), window_size)
+                for (start, end, window_data, window_mask), model_recon in zip(batch_meta, batch_preds):
+                    if direction == 'right2left':
+                        model_recon = np.flip(model_recon)
+                    recon_window = np.where(window_mask == 1.0, window_data, model_recon)
+                    full_recon[start:end] = np.nansum([full_recon[start:end], recon_window], axis=0)
+                    counts[start:end] += (window_mask == 0.0).astype(float)
 
             raw_prediction = np.divide(
                 full_recon, counts, out=np.full_like(full_recon, np.nan), where=counts > 0
