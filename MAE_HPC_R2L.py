@@ -1265,6 +1265,9 @@ def train_MAE(
     else:
         current_dataset = training_ds.copy()
 
+    current_val_dataset = val_ds_heldout.copy()
+    val_active_mask = (~np.isnan(current_val_dataset)).astype(float)
+
     resume_model = None
     if initialmodel is not None:
         if isinstance(initialmodel, tf.keras.Model):
@@ -1294,7 +1297,7 @@ def train_MAE(
         print(f"\n--- Iteration {iteration}/{iterations} | Window Size: {current_window_size} ---")
 
         current_windows_idx = find_windows_of_data(
-            training_ds,
+            current_dataset,
             window_size=current_window_size,
             overlap_stride=int(current_window_size // 2)
         )
@@ -1304,14 +1307,14 @@ def train_MAE(
         
         print("prepping training data")
         val_windows_idx = find_windows_of_data(
-            val_ds_heldout,
+            current_val_dataset,
             window_size=current_window_size,
-            stride=5
+            overlap_stride=int(current_window_size // 2)
         )
         tf_train, tf_val, n_train_win, n_val_win = prep_training(
-            train_source_df=training_ds,
+            train_source_df=current_dataset,
             split_windows_idx=current_windows_idx,
-            val_source_df=val_ds_heldout,
+            val_source_df=current_val_dataset,
             val_windows_idx=val_windows_idx,
             batch_size=16,
             random_seed=random_seed
@@ -1396,6 +1399,17 @@ def train_MAE(
 
         current_dataset = reconstructed_df
         active_mask = (~np.isnan(current_dataset)).astype(float)
+
+        reconstructed_val_df = reconstruct_ds_with_MAE(
+            model=trained_model,
+            current_df=current_val_dataset,
+            active_mask_df=val_active_mask,
+            window_size=current_window_size,
+            stride=5
+        )
+        reconstructed_val_df.index = current_val_dataset.index
+        current_val_dataset = reconstructed_val_df
+        val_active_mask = (~np.isnan(current_val_dataset)).astype(float)
 
         floor = current_window_size + 10
         current_mode = reeval_and_hist(
