@@ -287,33 +287,24 @@ def define_L2R_functions():
         x_input = tf.concat([x_masked, mask], axis=-1)
         return x_input, x, mask, start, t_step
 
-    def prep_training(train_source_df, split_windows_idx, batch_size=16, random_seed=42):
+    def prep_training(train_source_df, split_windows_idx, val_source_df, val_windows_idx, batch_size=16, random_seed=42):
         """
-        Receives the 90% training timesteps and randomly divides them into
-        88.9% train / 11.1% validation (= 80% train / 10% val of total dataset),
-        then shuffles training windows across batches.
+        Extracts training windows from the 80% training split and validation windows
+        from the dedicated held-out 10% validation split.
         """
-        timesteps = list(split_windows_idx.keys())
-        train_time, val_time = train_test_split(
-            timesteps,
-            train_size=(8.0 / 9.0),
-            random_state=random_seed,
-            shuffle=True
-        )
-
-        def grab_windows(time_list):
+        def grab_windows(source_df, win_dict):
             X, info = [], []
-            for t in time_list:
-                transect = train_source_df[t].values
-                for (start, stop) in split_windows_idx[t]:
+            for t, spans in win_dict.items():
+                transect = source_df[t].values
+                for (start, stop) in spans:
                     X.append(transect[start:stop])
                     info.append({'timestep': t, 'start': start, 'stop': stop})
             return np.array(X, dtype="float32"), info
 
-        X_train, info_train = grab_windows(train_time)
-        X_val, info_val = grab_windows(val_time)
+        X_train, info_train = grab_windows(train_source_df, split_windows_idx)
+        X_val, info_val = grab_windows(val_source_df, val_windows_idx)
 
-        print(f"Window count (random split within 90% train slice) --- Train: {len(X_train)}, Val: {len(X_val)}")
+        print(f"Window count (80% Train / 10% Held-out Val) --- Train: {len(X_train)}, Val: {len(X_val)}")
 
         def build_ds(X, info, shuffle=False):
             if len(X) == 0:
@@ -1084,6 +1075,89 @@ plot_cross_shore_error_and_variance = plot_tools["plot_cross_shore_error_and_var
 plot_heldout_transect_profiles = plot_tools["plot_heldout_transect_profiles"]
 
 
+
+def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, savepath):
+    """
+    Plots the 80% Train / 10% Validation / 10% Test split across all transects and survey timesteps,
+    plus cross-shore valid-data coverage (%) for each split.
+    """
+    os.makedirs(savepath, exist_ok=True)
+    transects = list(selected_ds.index.get_level_values("Transect").unique())
+    timesteps = list(selected_ds.columns)
+    n_tran = len(transects)
+    n_time = len(timesteps)
+
+    train_set = set(train_cols)
+    val_set = set(val_cols)
+    test_set = set(test_cols)
+
+    # Code matrix: 0 = missing/all-NaN survey, 1 = Train (80%), 2 = Val (10%), 3 = Test (10%)
+    grid = np.zeros((n_tran, n_time), dtype=float)
+    for r_idx, tid in enumerate(transects):
+        sub = selected_ds.xs(tid)
+        has_data = (~np.isnan(sub.values)).any(axis=0)
+        for c_idx, col in enumerate(timesteps):
+            if not has_data[c_idx]:
+                grid[r_idx, c_idx] = 0.0
+            elif col in train_set:
+                grid[r_idx, c_idx] = 1.0
+            elif col in val_set:
+                grid[r_idx, c_idx] = 2.0
+            elif col in test_set:
+                grid[r_idx, c_idx] = 3.0
+
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+
+    cmap = ListedColormap(["#EAEAEA", "#1f77b4", "#ff7f0e", "#2ca02c"])
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(15, 8.5), gridspec_kw={"height_ratios": [2.2, 1.0]}
+    )
+
+    ax1.imshow(grid, aspect="auto", cmap=cmap, vmin=-0.5, vmax=3.5, interpolation="nearest")
+    ax1.set_yticks(np.arange(n_tran))
+    ax1.set_yticklabels([str(t) for t in transects], fontsize=8)
+    ax1.set_ylabel("Transect ID", fontsize=11)
+    ax1.set_xlabel("Survey Timestep Index", fontsize=11)
+    ax1.set_title(
+        f"Temporal Data Split Across Transects ? Train: {len(train_cols)} ({len(train_cols)/n_time:.1%}) | "
+        f"Val: {len(val_cols)} ({len(val_cols)/n_time:.1%}) | Test: {len(test_cols)} ({len(test_cols)/n_time:.1%})",
+        fontsize=12, fontweight="bold"
+    )
+
+    legend_handles = [
+        Patch(facecolor="#1f77b4", label=f"Train ({len(train_cols)} surveys, {len(train_cols)/n_time:.1%})"),
+        Patch(facecolor="#ff7f0e", label=f"Validation ({len(val_cols)} surveys, {len(val_cols)/n_time:.1%})"),
+        Patch(facecolor="#2ca02c", label=f"Test ({len(test_cols)} surveys, {len(test_cols)/n_time:.1%})"),
+        Patch(facecolor="#EAEAEA", edgecolor="#BBBBBB", label="No Survey Data (All NaN)"),
+    ]
+    ax1.legend(handles=legend_handles, loc="upper right", frameon=True, fontsize=9)
+
+    # Bottom panel: cross-shore valid-data coverage (%) per split
+    cross_shore_idx = selected_ds.index.get_level_values("CrossShore").unique().values
+    for label, cols, color in [
+        ("Train (80%)", train_cols, "#1f77b4"),
+        ("Validation (10%)", val_cols, "#ff7f0e"),
+        ("Test (10%)", test_cols, "#2ca02c"),
+    ]:
+        sub_df = selected_ds[cols]
+        cov = (~np.isnan(sub_df.values)).reshape(n_tran, len(cross_shore_idx), len(cols)).mean(axis=(0, 2)) * 100.0
+        ax2.plot(cross_shore_idx, cov, label=label, color=color, linewidth=1.8)
+
+    ax2.set_xlabel("Cross-Shore Index", fontsize=11)
+    ax2.set_ylabel("Valid Data Coverage (%)", fontsize=11)
+    ax2.set_title("Cross-Shore Survey Coverage by Split", fontsize=11, fontweight="bold")
+    ax2.set_ylim(0, 105)
+    ax2.grid(True, linestyle=":", alpha=0.6)
+    ax2.legend(loc="lower left", fontsize=9)
+
+    plt.tight_layout()
+    out_path = os.path.join(savepath, "data_split_80_10_10_transects.png")
+    plt.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved 80/10/10 transect data-split plot to: {out_path}")
+
+
 def train_MAE(
     ds,
     ds_orig,
@@ -1094,7 +1168,8 @@ def train_MAE(
     avg_mwl,
     savepath,
     modelsavepath,
-    train_frac=0.90,
+    train_frac=0.80,
+    val_frac=0.10,
     random_seed=42,
     initialmodel=None,
     start_iteration=1,
@@ -1144,26 +1219,44 @@ def train_MAE(
     heldout_transects_list = [t for t in all_available_transects if t not in included_transects]
     print("Held-out transects (not used in training):", heldout_transects_list)
 
-    # 2. Random temporal split: 90% of timesteps for training, 10% held out for testing
+    # 2. Random temporal split: 80% training, 10% held-out validation, 10% held-out testing
     all_timesteps = list(selected_ds.columns)
-    train_cols, test_cols = train_test_split(
+    train_cols, temp_cols = train_test_split(
         all_timesteps,
         train_size=train_frac,
+        random_state=random_seed,
+        shuffle=True
+    )
+    val_ratio_within_temp = val_frac / (1.0 - train_frac)
+    val_cols, test_cols = train_test_split(
+        temp_cols,
+        train_size=val_ratio_within_temp,
         random_state=random_seed,
         shuffle=True
     )
 
     col_order = {col: idx for idx, col in enumerate(selected_ds.columns)}
     train_cols = sorted(train_cols, key=lambda c: col_order[c])
+    val_cols = sorted(val_cols, key=lambda c: col_order[c])
     test_cols = sorted(test_cols, key=lambda c: col_order[c])
 
     print(
         f"Random timestep split (range {num_training}, seed={random_seed}): "
-        f"{len(train_cols)} train timesteps ({train_frac:.0%}), "
-        f"{len(test_cols)} held-out test timesteps ({1 - train_frac:.0%})"
+        f"{len(train_cols)} train ({len(train_cols)/len(all_timesteps):.1%}), "
+        f"{len(val_cols)} val ({len(val_cols)/len(all_timesteps):.1%}), "
+        f"{len(test_cols)} test ({len(test_cols)/len(all_timesteps):.1%})"
+    )
+
+    plot_data_split_on_transects(
+        selected_ds=selected_ds,
+        train_cols=train_cols,
+        val_cols=val_cols,
+        test_cols=test_cols,
+        savepath=savepath
     )
 
     training_ds = selected_ds[train_cols].copy()
+    val_ds_heldout = selected_ds[val_cols].copy()
     test_ds_heldout = selected_ds[test_cols].copy()
 
     if initial_ds is not None:
@@ -1209,9 +1302,16 @@ def train_MAE(
             break
         
         print("prepping training data")
+        val_windows_idx = find_windows_of_data(
+            val_ds_heldout,
+            window_size=current_window_size,
+            stride=5
+        )
         tf_train, tf_val, n_train_win, n_val_win = prep_training(
             train_source_df=training_ds,
             split_windows_idx=current_windows_idx,
+            val_source_df=val_ds_heldout,
+            val_windows_idx=val_windows_idx,
             batch_size=16,
             random_seed=random_seed
         )
@@ -1465,12 +1565,13 @@ if __name__ == "__main__":
         avg_mwl=avg_mwl1820,
         savepath=savepath,
         modelsavepath=modelsavepath,
-        train_frac=0.90,          # Random 90% timesteps train, 10% timesteps test
+        train_frac=0.80,
+        val_frac=0.10,          # Random 90% timesteps train, 10% timesteps test
         random_seed=42,
     )
 
     # Save the 90% training reconstruction
-    recon_train_df.to_pickle(os.path.join(savepath, "train_90pct_reconstructed.pkl"))
+    recon_train_df.to_pickle(os.path.join(savepath, "train_80pct_reconstructed.pkl"))
 
     # 2. Reconstruct the held-out 10% test timesteps + plot Cross-Shore Error & Variance profile
     recon_test_df = evaluate_on_test_timesteps(

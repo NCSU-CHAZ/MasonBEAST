@@ -287,10 +287,10 @@ def define_ALT_functions():
         x_input = tf.concat([x_masked, mask], axis=-1)
         return x_input, x, mask, start, t_step
 
-    def prep_training(train_source_df, split_windows_idx, epoch_tracker, batch_size=16, random_seed=42):
+    def prep_training(train_source_df, split_windows_idx, val_source_df, val_windows_idx, epoch_tracker, batch_size=16, random_seed=42):
         """
-        Receives the 90% training timesteps and randomly divides them into
-        88.9% train / 11.1% validation (= 80% train / 10% val of total dataset).
+        Extracts training windows from the 80% training split and validation windows
+        from the dedicated held-out 10% validation split.
         Flips training windows spatially on odd epochs (R2L) vs even epochs (L2R).
         """
         def alternate_masking_layer(x, start, t_step):
@@ -302,27 +302,19 @@ def define_ALT_functions():
             )
             return masking_layer(x_processed, start, t_step)
 
-        timesteps = list(split_windows_idx.keys())
-        train_time, val_time = train_test_split(
-            timesteps,
-            train_size=(8.0 / 9.0),
-            random_state=random_seed,
-            shuffle=True
-        )
-
-        def grab_windows(time_list):
+        def grab_windows(source_df, win_dict):
             X, info = [], []
-            for t in time_list:
-                transect = train_source_df[t].values
-                for (start, stop) in split_windows_idx[t]:
+            for t, spans in win_dict.items():
+                transect = source_df[t].values
+                for (start, stop) in spans:
                     X.append(transect[start:stop])
                     info.append({'timestep': t, 'start': start, 'stop': stop})
             return np.array(X, dtype="float32"), info
 
-        X_train, info_train = grab_windows(train_time)
-        X_val, info_val = grab_windows(val_time)
+        X_train, info_train = grab_windows(train_source_df, split_windows_idx)
+        X_val, info_val = grab_windows(val_source_df, val_windows_idx)
 
-        print(f"Window count (random split within 90% train slice) --- Train: {len(X_train)}, Val: {len(X_val)}")
+        print(f"Window count (80% Train / 10% Held-out Val) --- Train: {len(X_train)}, Val: {len(X_val)}")
 
         def build_ds(X, info, is_training=False):
             if len(X) == 0:
@@ -1126,7 +1118,8 @@ def train_MAE(
     avg_mwl,
     savepath,
     modelsavepath,
-    train_frac=0.90,
+    train_frac=0.80,
+        val_frac=0.10,
     random_seed=42,
     initialmodel=None,
     start_iteration=1,
@@ -1243,9 +1236,16 @@ def train_MAE(
             break
         
         print("prepping training data")
+        val_windows_idx = find_windows_of_data(
+            val_ds_heldout,
+            window_size=current_window_size,
+            stride=5
+        )
         tf_train, tf_val, n_train_win, n_val_win = prep_training(
             train_source_df=training_ds,
             split_windows_idx=current_windows_idx,
+            val_source_df=val_ds_heldout,
+            val_windows_idx=val_windows_idx,
             epoch_tracker=epoch_tracker,
             batch_size=16,
             random_seed=random_seed
@@ -1504,12 +1504,13 @@ if __name__ == "__main__":
         avg_mwl=avg_mwl1820,
         savepath=savepath,
         modelsavepath=modelsavepath,
-        train_frac=0.90,          # Random 90% timesteps train, 10% timesteps test
+        train_frac=0.80,
+        val_frac=0.10,          # Random 90% timesteps train, 10% timesteps test
         random_seed=42,
     )
 
     # Save the 90% training reconstruction
-    recon_train_df.to_pickle(os.path.join(savepath, "train_90pct_reconstructed.pkl"))
+    recon_train_df.to_pickle(os.path.join(savepath, "train_80pct_reconstructed.pkl"))
 
     # 2. Reconstruct the held-out 10% test timesteps + plot Cross-Shore Error & Variance profile
     recon_test_df = evaluate_on_test_timesteps(
