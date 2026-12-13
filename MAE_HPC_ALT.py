@@ -1189,6 +1189,7 @@ def train_MAE(
     )
 
     training_ds = selected_ds[train_cols].copy()
+    val_ds_heldout = selected_ds[val_cols].copy()
     test_ds_heldout = selected_ds[test_cols].copy()
 
     if initial_ds is not None:
