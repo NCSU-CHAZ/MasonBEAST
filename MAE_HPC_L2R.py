@@ -171,7 +171,7 @@ def define_L2R_functions():
             self.dec_tr2 = layers.Conv1DTranspose(16, 3, strides=2, activation='relu', padding='same')
             self.dec_tr3 = layers.Conv1DTranspose(32, 3, strides=2, activation='relu', padding='same')
             self.dec_flat = layers.Flatten()
-            self.dec_dense = layers.Dense(window_size, activation='sigmoid')
+            self.dec_dense = layers.Dense(window_size, activation='linear')
             self.dec_reshape = layers.Reshape((window_size, 1))
             self.build((None, window_size, 2))
 
@@ -335,7 +335,7 @@ def define_L2R_functions():
         train_ds = build_ds(X_train, info_train, shuffle=True)
         val_ds = build_ds(X_val, info_val, shuffle=False)
 
-        return train_ds, val_ds
+        return train_ds, val_ds, len(X_train), len(X_val)
 
     def window_split(start, stop, size, overlap):
         return [(i, i + size) for i in range(start, stop - size + 1, int(overlap))]
@@ -1209,12 +1209,16 @@ def train_MAE(
             break
         
         print("prepping training data")
-        tf_train, tf_val = prep_training(
+        tf_train, tf_val, n_train_win, n_val_win = prep_training(
             train_source_df=training_ds,
             split_windows_idx=current_windows_idx,
             batch_size=16,
             random_seed=random_seed
         )
+
+        if n_train_win == 0 or n_val_win == 0:
+            print(f"Stopping early at iteration {iteration}: empty split (n_train={n_train_win}, n_val={n_val_win}) for window_size={current_window_size}.")
+            break
 
         print("training model")
         trained_model, history = run_MAE(
@@ -1429,8 +1433,8 @@ if __name__ == "__main__":
     # --- Update base_dir to match your HPC cluster's mount point ---
     base_dir = "/rsstu/users/k/kanarde/MasonBEAST"
 
-    modelsavepath = os.path.join(base_dir, "data/trained_models/testing_standardization/dense1820/")
-    savepath = os.path.join(base_dir, "data/testingtime1/testing_standardization/dense1820/")
+    modelsavepath = os.path.join(base_dir, "data/trained_models/testing_standardization/dense1820_linearactivation/")
+    savepath = os.path.join(base_dir, "data/testingtime1/testing_standardization/dense1820_linearactivation/")
     transect_1702827001820_path = os.path.join(base_dir, "data/DEMs/1702827001820/Transects/alongshore_transects.mat")
     figpath1820 = os.path.join(savepath, "1702827001820/Figures/")
 
