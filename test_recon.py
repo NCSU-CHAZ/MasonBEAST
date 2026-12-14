@@ -262,7 +262,7 @@ for pipe_name, cfg in PIPELINES.items():
         model_path, custom_objects=custom_objects, compile=False
     )
 
-    inferred_ws = trained_model.input_shape[1] if isinstance(trained_model.input_shape, tuple) and trained_model.input_shape[1] is not None else FINAL_WINDOW_SIZE
+    inferred_ws = int(getattr(trained_model, "window_size", getattr(trained_model, "seq_len", FINAL_WINDOW_SIZE)))
     print(f"  [{pipe_name}] Using model window_size={inferred_ws}")
 
     reconstructed_transects = {}
