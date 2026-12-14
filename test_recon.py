@@ -1,3 +1,10 @@
+"""
+Reconstruct the held-out 10% test surveys with the saved model chain (it1 -> itN)
+and plot every test survey per transect, lower beach only (CrossShore >= 200).
+
+Uses the exact split saved by train_MAE (data_split.json), so the "test" surveys
+are truly the ones held out of training.
+"""
 import os
 import re
 import math
@@ -7,119 +14,72 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")  # Safe for headless HPC execution
 import matplotlib.pyplot as plt
-import tensorflow as tf
 
 # -------------------------------------------------------------------------
-# 1. Configuration (Exact Paths from MAE_HPC_*.py)
+# 1. Configuration
 # -------------------------------------------------------------------------
 BASE_DIR = "/rsstu/users/k/kanarde/MasonBEAST"
-MAT_PATH = os.path.join(
-    BASE_DIR, "data/DEMs/1702827001820/Transects/alongshore_transects.mat"
-)
-FINAL_WINDOW_SIZE = 175  # Window size at iteration 10
+RUN_NAME = "window_norm_lowerbeach"
+MAT_PATH = os.path.join(BASE_DIR, "data/DEMs/1702827001820/Transects/alongshore_transects.mat")
+ITERATIONS = 10
 STRIDE = 5
-RANDOM_SEED = 42
-TRAIN_FRAC = 0.80
-VAL_FRAC = 0.10
 
+# R2L and ALT need the same lower-beach / window-normalization changes before they
+# can be added here; their old models expect demeaned full-transect input.
 PIPELINES = {
     "L2R": {
         "module": "MAE_HPC_L2R",
-        "model_dir": os.path.join(
-            BASE_DIR, "data/trained_models/testing_standardization/dense1820_linearactivation"
-        ),
-        "data_dir": os.path.join(
-            BASE_DIR, "data/testingtime1/testing_standardization/dense1820_linearactivation"
-        ),
-        "model_file": "it10_L2R_MAE.keras",
-    },
-    "R2L": {
-        "module": "MAE_HPC_R2L",
-        "model_dir": os.path.join(
-            BASE_DIR, "data/trained_models/testing_standardization/dense1820_R2L_linearactivation"
-        ),
-        "data_dir": os.path.join(
-            BASE_DIR, "data/testingtime1/testing_standardization/dense1820_R2L_linearactivation"
-        ),
-        "model_file": "it10_R2L_MAE.keras",
-    },
-    "ALT": {
-        "module": "MAE_HPC_ALT",
-        "model_dir": os.path.join(
-            BASE_DIR, "data/trained_models/testing_standardization/dense1820_ALT_linearactivation"
-        ),
-        "data_dir": os.path.join(
-            BASE_DIR, "data/testingtime1/testing_standardization/dense1820_ALT_linearactivation"
-        ),
-        "model_file": "it10_ALT_MAE.keras",
+        "prefix": "L2R",
+        "model_dir": os.path.join(BASE_DIR, f"data/trained_models/{RUN_NAME}/dense1820_L2R"),
+        "data_dir": os.path.join(BASE_DIR, f"data/testingtime1/{RUN_NAME}/dense1820_L2R"),
     },
 }
 
 
-# -------------------------------------------------------------------------
-# 2. Transect Prediction, Alongshore Sorting & Plotting Functions
-# -------------------------------------------------------------------------
-def predict_transect(mae_pipe, model, transect_df, window_size, stride=5):
-    """Apply the pre-trained MAE model onto a single transect DataFrame to predict gaps."""
-    current_dataset = transect_df.copy()
-    active_mask = (~np.isnan(current_dataset)).astype(float)
-
-    reconstructed_df = mae_pipe.reconstruct_ds_with_MAE(
-        model=model,
-        current_df=current_dataset,
-        active_mask_df=active_mask,
-        window_size=window_size,
-        stride=stride,
-    )
-    reconstructed_df.index = current_dataset.index
-    return reconstructed_df
-
-
 def extract_y_loc(name):
     match = re.search(r"y(-?\d+\.?\d*)", str(name))
-    if match:
-        return float(match.group(1))
-    return 0.0
+    return float(match.group(1)) if match else 0.0
 
 
-def plot_transect_reconstructions(
-    transect_name, orig_df, recon_df, save_dir, pipeline_label
-):
-    """Plot all held-out 10% test surveys for a single transect."""
+# -------------------------------------------------------------------------
+# 2. Plotting
+# -------------------------------------------------------------------------
+def _gap_spans(ax, x_idx, y_orig, y_recon):
+    """Shade gaps: light = filled by the model, dark = left unfilled (not bounded / too long)."""
+    gap = np.isnan(y_orig)
+    if not gap.any():
+        return
+    d = np.diff(np.concatenate([[0], gap.astype(int), [0]]))
+    for s, e in zip(np.where(d == 1)[0], np.where(d == -1)[0] - 1):
+        filled = not np.isnan(y_recon[s:e + 1]).any()
+        ax.axvspan(x_idx[s] - 0.5, x_idx[e] + 0.5, color="#d62728" if filled else "gray",
+                   alpha=0.10 if filled else 0.25, lw=0, zorder=0)
+
+
+def plot_transect_reconstructions(transect_name, orig_df, recon_df, save_dir, pipeline_label):
     survey_cols = list(orig_df.columns)
     n_surveys = len(survey_cols)
     x_idx = orig_df.index.to_numpy()
 
     ncols = 4
     nrows = math.ceil(n_surveys / ncols)
-    fig, axes = plt.subplots(
-        nrows, ncols, figsize=(4.5 * ncols, 2.8 * nrows), sharex=True, sharey=True
-    )
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 2.8 * nrows), sharex=True, sharey=True)
     axes = np.atleast_1d(axes).ravel()
 
     for idx, col in enumerate(survey_cols):
         ax = axes[idx]
         y_orig = orig_df[col].to_numpy(dtype=float)
         y_recon = recon_df[col].to_numpy(dtype=float)
-        filled_mask = np.isnan(y_orig) & (~np.isnan(y_recon))
+        filled_mask = np.isnan(y_orig) & ~np.isnan(y_recon)
+        n_gap = int(np.isnan(y_orig).sum())
 
-        ax.plot(x_idx, y_recon, color="#1f77b4", lw=1.2, alpha=0.85, label="Reconstructed")
+        _gap_spans(ax, x_idx, y_orig, y_recon)
         ax.plot(x_idx, y_orig, color="black", lw=1.4, label="Observed")
+        if filled_mask.any():
+            ax.plot(x_idx, np.where(filled_mask, y_recon, np.nan), color="#d62728", lw=1.8,
+                    label="Predicted Gap", zorder=3)
 
-        if np.any(filled_mask):
-            y_filled_only = np.where(filled_mask, y_recon, np.nan)
-            ax.scatter(
-                x_idx[filled_mask],
-                y_recon[filled_mask],
-                color="#d62728",
-                s=10,
-                zorder=4,
-                label="Predicted Gap",
-            )
-            ax.plot(x_idx, y_filled_only, color="#d62728", lw=1.6, zorder=3)
-
-        n_filled = int(np.sum(filled_mask))
-        ax.set_title(f"{col}\n(filled: {n_filled} pts)", fontsize=8.5)
+        ax.set_title(f"{col}\n(filled {int(filled_mask.sum())} of {n_gap} missing)", fontsize=8.5)
         ax.grid(True, linestyle=":", alpha=0.5)
         if idx == 0:
             ax.legend(loc="upper right", fontsize=7.5, framealpha=0.9)
@@ -127,33 +87,20 @@ def plot_transect_reconstructions(
     for empty_ax in axes[n_surveys:]:
         empty_ax.set_visible(False)
 
-    fig.suptitle(
-        f"{transect_name} — Held-Out 10% Test Cross-Shore Reconstructions ({pipeline_label} Iter 10)",
-        fontsize=13,
-        fontweight="bold",
-        y=1.005,
-    )
+    fig.suptitle(f"{transect_name} — Held-Out Test Reconstructions, Lower Beach ({pipeline_label} chain)",
+                 fontsize=13, fontweight="bold", y=1.005)
     fig.supxlabel("Cross-Shore Index", fontsize=11)
-    fig.supylabel("Elevation (Demeaned, m)", fontsize=11)
+    fig.supylabel("Elevation (m)", fontsize=11)
     plt.tight_layout()
-
-    out_png = os.path.join(save_dir, f"{transect_name}_test_cross_shore.png")
-    plt.savefig(out_png, dpi=180, bbox_inches="tight")
+    plt.savefig(os.path.join(save_dir, f"{transect_name}_test_cross_shore.png"), dpi=180, bbox_inches="tight")
     plt.close(fig)
 
 
-def plot_alongshore_survey_overview(
-    sorted_orig, sorted_recon, survey_col, save_path, pipeline_label
-):
-    """Plot a single held-out test survey across every sorted transect from south to north."""
+def plot_alongshore_survey_overview(sorted_orig, sorted_recon, survey_col, save_path, pipeline_label):
     transect_names = list(sorted_orig.keys())
-    n_transects = len(transect_names)
     ncols = 4
-    nrows = math.ceil(n_transects / ncols)
-
-    fig, axes = plt.subplots(
-        nrows, ncols, figsize=(4.5 * ncols, 2.6 * nrows), sharex=True, sharey=True
-    )
+    nrows = math.ceil(len(transect_names) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 2.6 * nrows), sharex=True, sharey=True)
     axes = np.atleast_1d(axes).ravel()
 
     for idx, t_name in enumerate(transect_names):
@@ -161,158 +108,80 @@ def plot_alongshore_survey_overview(
         x_idx = sorted_orig[t_name].index.to_numpy()
         y_orig = sorted_orig[t_name][survey_col].to_numpy(dtype=float)
         y_recon = sorted_recon[t_name][survey_col].to_numpy(dtype=float)
-        filled_mask = np.isnan(y_orig) & (~np.isnan(y_recon))
+        filled_mask = np.isnan(y_orig) & ~np.isnan(y_recon)
 
-        ax.plot(x_idx, y_recon, color="#1f77b4", lw=1.2, label="Reconstructed")
+        _gap_spans(ax, x_idx, y_orig, y_recon)
         ax.plot(x_idx, y_orig, color="black", lw=1.3, label="Observed")
-        if np.any(filled_mask):
-            ax.scatter(
-                x_idx[filled_mask],
-                y_recon[filled_mask],
-                color="#d62728",
-                s=9,
-                zorder=4,
-                label="Predicted Gap",
-            )
-
-        ax.set_title(f"{t_name} (filled={int(np.sum(filled_mask))})", fontsize=8.5)
+        if filled_mask.any():
+            ax.plot(x_idx, np.where(filled_mask, y_recon, np.nan), color="#d62728", lw=1.8,
+                    label="Predicted Gap", zorder=3)
+        ax.set_title(f"{t_name} (filled={int(filled_mask.sum())})", fontsize=8.5)
         ax.grid(True, linestyle=":", alpha=0.5)
         if idx == 0:
             ax.legend(loc="upper right", fontsize=7.5)
 
-    for empty_ax in axes[n_transects:]:
+    for empty_ax in axes[len(transect_names):]:
         empty_ax.set_visible(False)
 
-    fig.suptitle(
-        f"Alongshore Test Survey Overview ({survey_col}) — {pipeline_label} Iter 10",
-        fontsize=13,
-        fontweight="bold",
-        y=1.005,
-    )
+    fig.suptitle(f"Alongshore Test Survey Overview ({survey_col}) — {pipeline_label} chain",
+                 fontsize=13, fontweight="bold", y=1.005)
     fig.supxlabel("Cross-Shore Index", fontsize=11)
-    fig.supylabel("Elevation (Demeaned, m)", fontsize=11)
+    fig.supylabel("Elevation (m)", fontsize=11)
     plt.tight_layout()
     plt.savefig(save_path, dpi=180, bbox_inches="tight")
     plt.close(fig)
 
 
 # -------------------------------------------------------------------------
-# 3. Load Normalized Dataset & Deterministic 10% Held-Out Test Split
+# 3. Run
 # -------------------------------------------------------------------------
-base_pipe = importlib.import_module("MAE_HPC_L2R")
-tran_raw = base_pipe.loadNprep(MAT_PATH)
-sorted_dict = base_pipe.sort_transects(tran_raw, descending=True)
-disp_dict, mean_dict = base_pipe.standardize_to_baseline(
-    sorted_dict, start_x=200, target_baseline=0.0
-)
+def main():
+    for pipe_name, cfg in PIPELINES.items():
+        split_path = os.path.join(cfg["model_dir"], "data_split.json")
+        if not os.path.exists(split_path):
+            print(f"\n[{pipe_name}] Skipping — no data_split.json at {split_path} (train first).")
+            continue
 
-ds_demeaned = pd.concat(disp_dict)
-ds_demeaned.index.names = ["Transect", "CrossShore"]
-avg_mwl = pd.DataFrame(mean_dict)
+        mae_pipe = importlib.import_module(cfg["module"])
+        _, ds_lower = mae_pipe.build_datasets(MAT_PATH)
+        _, _, test_cols = mae_pipe.load_split(split_path)
+        test_cols = [c for c in ds_lower.columns if c in set(test_cols)]
 
-selected_transects = [
-    t for t in ds_demeaned.index.get_level_values("Transect").unique()
-    if -12.0 <= extract_y_loc(t) <= 16.3
-]
-selected_ds = ds_demeaned.loc[selected_transects].copy()
+        selected_transects = [
+            t for t in ds_lower.index.get_level_values("Transect").unique()
+            if -12.0 <= extract_y_loc(t) <= 16.3
+        ]
+        test_df = ds_lower.loc[selected_transects, test_cols].copy()
+        print(f"\n[{pipe_name}] Held-out test set: {test_df.shape} ({len(test_cols)} surveys)")
 
-all_cols = list(selected_ds.columns)
-rng = np.random.default_rng(RANDOM_SEED)
-perm_cols = list(rng.permutation(all_cols))
-n_total = len(perm_cols)
-n_train = int(round(TRAIN_FRAC * n_total))
-n_val = int(round(VAL_FRAC * n_total))
-test_cols = perm_cols[n_train + n_val :]
+        output_dir = os.path.join(cfg["data_dir"], "test_predictions_model_chain")
+        plot_dir = os.path.join(output_dir, "cross_shore_plots")
+        os.makedirs(plot_dir, exist_ok=True)
 
-test_df_norm = selected_ds[test_cols].copy()
-print(f"Loaded held-out 10% test set: {test_df_norm.shape} ({len(test_cols)} surveys)")
-
-alongshore_transects = {
-    transect_name: group.droplevel("Transect")
-    for transect_name, group in test_df_norm.groupby(level="Transect")
-}
-sorted_alongshore_keys = sorted(alongshore_transects.keys(), key=extract_y_loc)
-sorted_alongshore = {k: alongshore_transects[k] for k in sorted_alongshore_keys}
-print(f"Sorted {len(sorted_alongshore)} transects alongshore from {sorted_alongshore_keys[0]} to {sorted_alongshore_keys[-1]}")
-
-
-# -------------------------------------------------------------------------
-# 4. Run Inference & Cross-Shore Plotting for Each Available Iter 10 Model
-# -------------------------------------------------------------------------
-for pipe_name, cfg in PIPELINES.items():
-    model_path = os.path.join(cfg["model_dir"], cfg["model_file"])
-    if not os.path.exists(model_path):
-        print(f"\n[{pipe_name}] Skipping — model not found yet at: {model_path}")
-        continue
-
-    print(f"\n[{pipe_name}] Loading Iteration 10 model: {model_path}")
-    mae_pipe = importlib.import_module(cfg["module"])
-
-    output_dir = os.path.join(cfg["data_dir"], "post_iter10_test_predictions")
-    plot_dir = os.path.join(output_dir, "cross_shore_plots")
-    os.makedirs(output_dir, exist_ok=True)
-    os.makedirs(plot_dir, exist_ok=True)
-
-    custom_objects = {
-        name: obj
-        for name, obj in vars(mae_pipe).items()
-        if isinstance(obj, type) and issubclass(obj, tf.keras.layers.Layer)
-    }
-    trained_model = tf.keras.models.load_model(
-        model_path, custom_objects=custom_objects, compile=False
-    )
-
-    inferred_ws = int(getattr(trained_model, "window_size", getattr(trained_model, "seq_len", FINAL_WINDOW_SIZE)))
-    print(f"  [{pipe_name}] Using model window_size={inferred_ws}")
-
-    reconstructed_transects = {}
-    for transect_name, transect_df in sorted_alongshore.items():
-        print(f"  [{pipe_name}] Predicting & plotting {transect_name} ...")
-        wrapped_df = pd.concat({transect_name: transect_df}, names=["Transect"])
-        recon_wrapped = predict_transect(
-            mae_pipe=mae_pipe,
-            model=trained_model,
-            transect_df=wrapped_df,
-            window_size=inferred_ws,
-            stride=STRIDE,
+        recon_df, fill_stage = mae_pipe.reconstruct_with_model_chain(
+            test_df, cfg["model_dir"], iterations=ITERATIONS, stride=STRIDE, prefix=cfg["prefix"]
         )
-        recon_transect = recon_wrapped.droplevel("Transect")
-        reconstructed_transects[transect_name] = recon_transect
+        recon_df.to_pickle(os.path.join(output_dir, f"test_10pct_{pipe_name}_reconstructed.pkl"))
+        fill_stage.to_pickle(os.path.join(output_dir, f"test_10pct_{pipe_name}_fill_stage.pkl"))
 
-        recon_transect.to_csv(os.path.join(output_dir, f"{transect_name}_test_pred.csv"))
-        plot_transect_reconstructions(
-            transect_name=transect_name,
-            orig_df=transect_df,
-            recon_df=recon_transect,
-            save_dir=plot_dir,
-            pipeline_label=pipe_name,
+        sorted_keys = sorted(selected_transects, key=extract_y_loc)
+        orig_by_t = {t: test_df.xs(t) for t in sorted_keys}
+        recon_by_t = {t: recon_df.xs(t) for t in sorted_keys}
+
+        for t in sorted_keys:
+            recon_by_t[t].to_csv(os.path.join(output_dir, f"{t}_test_pred.csv"))
+            plot_transect_reconstructions(t, orig_by_t[t], recon_by_t[t], plot_dir, pipe_name)
+
+        filled_counts = (test_df.isna() & recon_df.notna()).sum(axis=0)
+        most_filled_survey = filled_counts.idxmax()
+        plot_alongshore_survey_overview(
+            orig_by_t, recon_by_t, most_filled_survey,
+            os.path.join(plot_dir, f"alongshore_overview_{pipe_name}_{most_filled_survey}.png"), pipe_name
         )
+        total_missing = int(test_df.isna().sum().sum())
+        print(f"[{pipe_name}] Filled {int(filled_counts.sum())} of {total_missing} missing points. "
+              f"Plots saved to: {plot_dir}")
 
-    full_test_reconstructed = pd.concat(reconstructed_transects, names=["Transect"])
-    full_test_reconstructed.to_pickle(
-        os.path.join(output_dir, f"test_10pct_iter10_{pipe_name}_reconstructed.pkl")
-    )
 
-    full_test_elev = mae_pipe.add_mean(
-        full_test_reconstructed.copy(), avg_mwl=avg_mwl.loc[test_cols]
-    )
-    full_test_elev.to_pickle(
-        os.path.join(output_dir, f"test_10pct_iter10_{pipe_name}_elev_m.pkl")
-    )
-
-    filled_counts = (
-        np.isnan(test_df_norm.loc[sorted_alongshore_keys])
-        & (~np.isnan(full_test_reconstructed))
-    ).sum(axis=0)
-    most_filled_survey = filled_counts.idxmax()
-    overview_path = os.path.join(
-        plot_dir, f"alongshore_overview_{pipe_name}_{most_filled_survey}.png"
-    )
-    plot_alongshore_survey_overview(
-        sorted_orig=sorted_alongshore,
-        sorted_recon=reconstructed_transects,
-        survey_col=most_filled_survey,
-        save_path=overview_path,
-        pipeline_label=pipe_name,
-    )
-    print(f"[{pipe_name}] Finished! Plots saved to: {plot_dir}")
+if __name__ == "__main__":
+    main()
