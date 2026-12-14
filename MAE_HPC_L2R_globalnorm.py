@@ -978,6 +978,121 @@ plot_hovmoller_comparison = plot_tools["plot_hovmoller_comparison"]
 plot_cross_shore_error_and_variance = plot_tools["plot_cross_shore_error_and_variance"]
 
 
+def plot_dem_density(ds, savepath, dem_id="", train_cols=None, val_cols=None, test_cols=None,
+                     included_transects=None):
+    """
+    Heatmap of how many valid (non-NaN) lower-beach points each transect has in each survey.
+      - dem_density_<dem_id>.png        : density only
+      - dem_density_split_<dem_id>.png  : same, with the train / validation / test surveys marked
+                                          (top strip + shaded columns) and transects outside the
+                                          training range greyed out
+    ds should contain ALL transects (raw or normalized; only NaN/non-NaN is used).
+    """
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch, Rectangle
+
+    os.makedirs(savepath, exist_ok=True)
+    counts = ds.notna().groupby(level="Transect", sort=False).sum()
+    transects = [str(t) for t in counts.index]
+    cols = list(counts.columns)
+    n_tran, n_time = counts.shape
+    n_pts = int(ds.groupby(level="Transect", sort=False).size().max())
+    fig_h = max(6.0, 0.17 * n_tran + 2.5)
+    ytick_fs = max(4, min(8, int(650 / max(n_tran, 1))))
+    tick_step = max(1, int(round(n_time / 12 / 5.0)) * 5) if n_time > 12 else 1
+    xticks = np.arange(0, n_time, tick_step)
+    title_tag = f" at Epoch {dem_id}" if dem_id else ""
+
+    def draw_density(ax, cmap="bwr"):
+        im = ax.imshow(counts.values, aspect="auto", cmap=cmap, vmin=0, vmax=n_pts,
+                       interpolation="nearest")
+        ax.set_yticks(np.arange(n_tran))
+        ax.set_yticklabels(transects, fontsize=ytick_fs)
+        ax.set_xticks(xticks)
+        ax.set_xticklabels([str(cols[i]) for i in xticks], fontsize=8)
+        ax.set_xlabel("Timestep")
+        ax.set_ylabel("Transect")
+        return im
+
+    # 1. density only
+    fig, ax = plt.subplots(figsize=(14, fig_h))
+    im = draw_density(ax)
+    ax.set_title(f"# of Points in Transects over Time{title_tag} (CrossShore >= {LOWER_BEACH_START})",
+                 fontweight="bold")
+    fig.colorbar(im, ax=ax, pad=0.01, label=f"Valid points (of {n_pts})")
+    out1 = os.path.join(savepath, f"dem_density_{dem_id or 'all'}.png")
+    plt.savefig(out1, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"-> Saved DEM density plot to: {out1}")
+
+    if train_cols is None:
+        return
+
+    # 2. density with the split marked
+    split_colors = {"train": "#D9D9D9", "val": "#7B2CBF", "test": "#FF4FB8"}
+    code = np.zeros(n_time)
+    col_pos = {c: i for i, c in enumerate(cols)}
+    for name, cset, val in (("train", train_cols, 1), ("val", val_cols, 2), ("test", test_cols, 3)):
+        for c in cset:
+            if c in col_pos:
+                code[col_pos[c]] = val
+    in_train_range = np.array([t in set(map(str, included_transects or counts.index)) for t in transects])
+
+    fig, (ax_s, ax) = plt.subplots(2, 1, figsize=(14, fig_h + 0.6), sharex=True,
+                                   gridspec_kw={"height_ratios": [0.6, fig_h]})
+    fig.subplots_adjust(hspace=0.03)
+    ax_s.imshow(code[None, :], aspect="auto", interpolation="nearest", vmin=-0.5, vmax=3.5,
+                cmap=ListedColormap(["#EAEAEA", split_colors["train"], split_colors["val"], split_colors["test"]]))
+    ax_s.set_yticks([0])
+    ax_s.set_yticklabels(["Split"], fontsize=8)
+    ax_s.tick_params(axis="x", bottom=False)
+    ax_s.set_title(
+        f"# of Points in Transects over Time{title_tag} — Train / Validation / Test Surveys "
+        f"(Train {int((code == 1).sum())}, Val {int((code == 2).sum())}, Test {int((code == 3).sum())})",
+        fontweight="bold")
+
+    im = draw_density(ax, cmap="bwr")   # red = dense, blue = sparse
+
+    # contiguous blocks of transects that are in the training range
+    runs, r = [], 0
+    while r < n_tran:
+        if in_train_range[r]:
+            r0 = r
+            while r < n_tran and in_train_range[r]:
+                r += 1
+            runs.append((r0, r))
+        else:
+            r += 1
+
+    # shade validation and test columns over the training-range transects
+    for i in range(n_time):
+        if code[i] in (2, 3):
+            color = split_colors["val"] if code[i] == 2 else split_colors["test"]
+            for r0, r1 in runs:
+                ax.add_patch(Rectangle((i - 0.5, r0 - 0.5), 1, r1 - r0, facecolor=color, alpha=0.85,
+                                       edgecolor="black", linewidth=0.4, zorder=3))
+    # outline the training-range block
+    for r0, r1 in runs:
+        ax.add_patch(Rectangle((-0.5, r0 - 0.5), n_time, r1 - r0, facecolor="none",
+                               edgecolor="black", linewidth=2.0, zorder=4))
+    # transects outside the training range are left as-is (outside the gold outline)
+
+    handles = [
+        Patch(facecolor=split_colors["train"], edgecolor="#999999", label="Train surveys (strip; unshaded below)"),
+        Patch(facecolor=split_colors["val"], alpha=0.85, edgecolor="black", linewidth=0.4, label="Validation surveys"),
+        Patch(facecolor=split_colors["test"], alpha=0.85, edgecolor="black", linewidth=0.4, label="Test surveys"),
+        Patch(facecolor="none", edgecolor="black", linewidth=2.0,
+              label="Transects in training range (outside = not used)"),
+    ]
+    ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.06), ncol=3, fontsize=9,
+              frameon=False)
+    fig.colorbar(im, ax=[ax_s, ax], pad=0.01, label=f"Valid points (of {n_pts})")
+    out2 = os.path.join(savepath, f"dem_density_split_{dem_id or 'all'}.png")
+    plt.savefig(out2, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"-> Saved DEM density + split plot to: {out2}")
+
+
 def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, savepath):
     """Plots the Train / Validation / Test split across transects and timesteps,
     plus cross-shore valid-data coverage (%) for each split."""
@@ -1005,7 +1120,7 @@ def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, s
     from matplotlib.colors import ListedColormap
     from matplotlib.patches import Patch
 
-    cmap = ListedColormap(["#EAEAEA", "#1f77b4", "#ff7f0e", "#2ca02c"])
+    cmap = ListedColormap(["#EAEAEA", "#BDBDBD", "#7B2CBF", "#FF4FB8"])
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 8.5), gridspec_kw={"height_ratios": [2.2, 1.0]})
 
     ax1.imshow(grid, aspect="auto", cmap=cmap, vmin=-0.5, vmax=3.5, interpolation="nearest")
@@ -1019,17 +1134,17 @@ def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, s
         fontsize=12, fontweight="bold"
     )
     ax1.legend(handles=[
-        Patch(facecolor="#1f77b4", label=f"Train ({len(train_cols)} surveys)"),
-        Patch(facecolor="#ff7f0e", label=f"Validation ({len(val_cols)} surveys)"),
-        Patch(facecolor="#2ca02c", label=f"Test ({len(test_cols)} surveys)"),
+        Patch(facecolor="#BDBDBD", label=f"Train ({len(train_cols)} surveys)"),
+        Patch(facecolor="#7B2CBF", label=f"Validation ({len(val_cols)} surveys)"),
+        Patch(facecolor="#FF4FB8", label=f"Test ({len(test_cols)} surveys)"),
         Patch(facecolor="#EAEAEA", edgecolor="#BBBBBB", label="No Survey Data (All NaN)"),
     ], loc="upper right", frameon=True, fontsize=9)
 
     cross_shore_idx = selected_ds.index.get_level_values("CrossShore").unique().values
     for label, cols, color in [
-        ("Train", train_cols, "#1f77b4"),
-        ("Validation", val_cols, "#ff7f0e"),
-        ("Test", test_cols, "#2ca02c"),
+        ("Train", train_cols, "#BDBDBD"),
+        ("Validation", val_cols, "#7B2CBF"),
+        ("Test", test_cols, "#FF4FB8"),
     ]:
         sub = selected_ds[cols].values
         cov = (~np.isnan(sub)).reshape(n_tran, len(cross_shore_idx), len(cols)).mean(axis=(0, 2)) * 100.0
@@ -1118,6 +1233,7 @@ def train_MAE(
     epochs=30,
     score_filled_points=False,
     make_videos=True,
+    dem_id="",
     initialmodel=None,
     start_iteration=1,
     initial_ds=None
@@ -1163,6 +1279,8 @@ def train_MAE(
     selected_ds = normalize(selected_ds, norm_stats)
 
     plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, savepath)
+    plot_dem_density(ds, savepath, dem_id=dem_id, train_cols=train_cols, val_cols=val_cols,
+                     test_cols=test_cols, included_transects=included_transects)
 
     training_ds = selected_ds[train_cols].copy()
     val_ds_heldout = selected_ds[val_cols].copy()
@@ -1412,6 +1530,7 @@ if __name__ == "__main__":
         val_frac=0.10,
         random_seed=42,
         epochs=30,
+        dem_id="1702827001820",
         score_filled_points=False,
     )
 
