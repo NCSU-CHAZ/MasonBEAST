@@ -17,7 +17,7 @@ import MAE_HPC_L2R as mae_pipe
 # -------------------------------------------------------------------------
 # 1. Configuration
 # -------------------------------------------------------------------------
-PIPELINE = "L2R"  # Options: "L2R", "R2L", "ALT"
+PIPELINE = "dense1820"  # Options: "L2R", "R2L", "ALT"
 FINAL_WINDOW_SIZE = 175  # Window size at iteration 10 (10 -> 20 -> ... -> 100)
 STRIDE = 5
 
