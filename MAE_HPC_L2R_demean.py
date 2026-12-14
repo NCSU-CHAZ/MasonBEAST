@@ -219,16 +219,20 @@ def define_L2R_functions():
             return [self.mse_tracker]
 
         def call(self, x):
-            x = self.enc_conv1(x)
-            x = self.enc_conv2(x)
-            encoded = self.enc_conv3(x)
-            x = self.dec_tr1(encoded)
-            x = self.dec_tr2(x)
-            x = self.dec_tr3(x)
-            x = self.dec_flat(x)
-            x = self.dec_dense(x)
-            decoded = self.dec_reshape(x)
-            return decoded
+            data = x[..., 0:1]   # elevation channel (0 at masked points)
+            vis = x[..., 1:2]    # 1 = visible/observed, 0 = gap or MAE mask
+            h = self.enc_conv1(x)
+            h = self.enc_conv2(h)
+            encoded = self.enc_conv3(h)
+            h = self.dec_tr1(encoded)
+            h = self.dec_tr2(h)
+            h = self.dec_tr3(h)
+            h = self.dec_flat(h)
+            h = self.dec_dense(h)
+            decoded = self.dec_reshape(h)
+            # Observed points are passed straight through; the network's output is used
+            # ONLY at gaps / masked points, so the model can never alter measured data.
+            return vis * data + (1.0 - vis) * decoded
 
         def get_config(self):
             config = super(Denoise, self).get_config()
@@ -597,8 +601,10 @@ def define_plotting_functions():
                     label='Masked Gap' if idx_g == 0 else ""
                 )
 
+        pred_masked = np.where(m == 0.0, pred, np.nan)
         plt.plot(x_idx, truth, color='black', linestyle='--', linewidth=1.8, label='Ground Truth')
-        plt.plot(x_idx, pred, color='deeppink', linewidth=2.2, label='MAE Prediction')
+        plt.plot(x_idx, pred_masked, color='deeppink', linewidth=2.2, marker='o', markersize=3,
+                 label='MAE Prediction (masked points only)')
         plt.scatter(x_idx, observed, color='#1f77b4', s=30, zorder=4, label='Unmasked Input')
 
         prefix = f"{stage_label} | " if stage_label else ""
@@ -689,11 +695,11 @@ def define_plotting_functions():
         ax.set_xlabel("Full Cross-shore Index")
         ax.set_ylabel("Elevation (m)" if include_dune else "Demeaned Elevation (m)")
 
-        label_recon = f'MAE-{window_size} Recon'
+        label_recon = f'MAE-{window_size} Gap Fill'
         label_orig = 'Original Survey' + (' (with Dune)' if include_dune else ' (Lower Beach)')
 
         line_recon, = ax.plot([], [], color='deeppink', linewidth=2, label=label_recon)
-        line_orig, = ax.plot([], [], color='blue', alpha=0.6, label=label_orig)
+        line_orig, = ax.plot([], [], color='blue', alpha=0.8, label=label_orig)
         ax.axvline(x=DUNE_OFFSET, color='black', linestyle=':', alpha=0.5)
 
         gap_spans = []
@@ -733,7 +739,8 @@ def define_plotting_functions():
                 for start, end in zip(gap_starts, gap_ends):
                     gap_spans.append(ax.axvspan(start, end, color='gray', alpha=0.25, zorder=0))
 
-            line_recon.set_data(x_coords, y_recon_full)
+            y_fill_only = np.where(np.isnan(y_orig_full) & ~np.isnan(y_recon_full), y_recon_full, np.nan)
+            line_recon.set_data(x_coords, y_fill_only)
             line_orig.set_data(x_coords, y_orig_full)
             mode_title = "Full Profile" if include_dune else "Lower Beach"
             ax.set_title(f"Reconstruction [{mode_title}] | Stage: MAE-{window_size} | Timestep: {frame}")

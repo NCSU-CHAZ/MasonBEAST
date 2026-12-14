@@ -1,8 +1,10 @@
 # Script to run L2R MAE training on HPC
+# Version: lower beach only (cross-shore index >= 200), per-window normalization,
+# gaps filled only when bounded by observed data on both sides.
 import os
 import re
-import glob
 import gc
+import json
 from collections import Counter
 
 # Force non-interactive backend BEFORE importing pyplot (prevents crashes on HPC)
@@ -10,25 +12,38 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
-import matplotlib.colors as mcolors
-import seaborn as sns
 
 import numpy as np
 import pandas as pd
-import mat73
 from scipy.io import loadmat
-from scipy import signal
-from PIL import Image
 
-from sklearn.metrics import accuracy_score, precision_score, recall_score
 from sklearn.model_selection import train_test_split
 
 import tensorflow as tf
 tf.config.threading.set_intra_op_parallelism_threads(8)
 tf.config.threading.set_inter_op_parallelism_threads(2)
 import keras
-from tensorflow.keras import layers, losses
+from tensorflow.keras import layers
 from tensorflow.keras.models import Model
+
+
+# ==========================================
+# 0. CONFIGURATION
+# ==========================================
+
+LOWER_BEACH_START = 200   # only cross-shore index >= this is trained on and reconstructed
+SD_FLOOR = 0.02           # m; floor on the per-window std so near-flat windows don't blow up
+RECON_BATCH = 2048        # windows per model call during reconstruction
+
+
+def context_for(window_size):
+    """Observed points required on EACH side of a gap inside a window.
+    The largest gap a window can fill is window_size - 2 * context_for(window_size)."""
+    return max(2, int(window_size) // 8)
+
+
+def max_gap_for(window_size):
+    return int(window_size) - 2 * context_for(window_size)
 
 
 # ==========================================
@@ -81,78 +96,74 @@ def sort_transects(ds, descending=True):
     return sorted_transects
 
 
-def beach_elev(
-    transect_data,
-    region_start=100,
-    region_end=200,
-    window=120,
-    quantile=0.1
-):
-    def _process_single(transect_matrix):
-        beach_region = transect_matrix.iloc[region_start:region_end + 1, :].copy()
-        beach_region = beach_region.apply(pd.to_numeric, errors="coerce")
+def build_datasets(mat_path):
+    """
+    Returns
+      ds_full  : full profiles (all cross-shore rows), raw elevation (m)
+      ds_lower : lower beach only (CrossShore >= LOWER_BEACH_START), raw elevation (m)
+    No transect-wide demeaning: normalization happens per window inside the model pipeline.
+    """
+    tran = loadNprep(mat_path)
+    sorted_dict = sort_transects(tran, descending=True)
+    ds_full = pd.concat(sorted_dict)
+    ds_full.index.names = ["Transect", "CrossShore"]
+    ds_full = ds_full.apply(pd.to_numeric, errors="coerce").astype(float)
 
-        beachface = pd.DataFrame(
-            index=beach_region.index,
-            columns=transect_matrix.columns,
-            dtype=float
-        )
-
-        for i, t in enumerate(transect_matrix.columns):
-            start = max(0, i - window + 1)
-            time_window = beach_region.iloc[:, start:i + 1]
-            beachface[t] = time_window.quantile(quantile, axis=1)
-
-        return beachface
-
-    if isinstance(transect_data, pd.DataFrame):
-        return _process_single(transect_data)
-    elif isinstance(transect_data, dict):
-        return {key: _process_single(df) for key, df in transect_data.items()}
-    else:
-        raise TypeError("transect_data must be a pandas DataFrame or a dictionary of DataFrames.")
-
-
-def standardize_to_baseline(transect_data, start_x=200, target_baseline=0.0):
-    def _process_single(df):
-        df_num = df.apply(pd.to_numeric, errors="coerce")
-
-        if start_x in df_num.index:
-            row_idx = df_num.index.get_loc(start_x)
-        elif isinstance(start_x, (int, np.integer)):
-            row_idx = start_x
-        else:
-            row_idx = np.argmin(np.abs(df_num.index.astype(float) - float(start_x)))
-
-        means_per_timestep = df_num.iloc[row_idx:, :].mean(axis=0)
-        standardized_df = df_num.sub(means_per_timestep, axis=1) + target_baseline
-
-        return standardized_df, means_per_timestep
-
-    if isinstance(transect_data, pd.DataFrame):
-        return _process_single(transect_data)
-    elif isinstance(transect_data, dict):
-        std_dict = {}
-        means_dict = {}
-        for key, df in transect_data.items():
-            std_df, means = _process_single(df)
-            std_dict[key] = std_df
-            means_dict[key] = means
-        return std_dict, means_dict
-    else:
-        raise TypeError("transect_data must be a pandas DataFrame or a dictionary of DataFrames.")
-
-
-def add_mean(ds_demeaned, avg_mwl):
-    if isinstance(avg_mwl, pd.DataFrame) and not isinstance(avg_mwl.index, pd.MultiIndex):
-        mwl_by_tran = avg_mwl.T.reindex(ds_demeaned.index, level="Transect")
-        return ds_demeaned + mwl_by_tran
-
-    return ds_demeaned.add(avg_mwl, axis=0)
+    ds_lower = ds_full[ds_full.index.get_level_values("CrossShore") >= LOWER_BEACH_START].copy()
+    print(f"Lower beach dataset (CrossShore >= {LOWER_BEACH_START}): {ds_lower.shape}")
+    return ds_full, ds_lower
 
 
 # ==========================================
-# 2. MODEL & TRAINING FUNCTIONS
+# 2. GAP UTILITIES
+# ==========================================
+
+def bounded_gaps(valid):
+    """
+    valid: 1-D boolean array (True = data present).
+    Returns a list of (gap_start, gap_end) inclusive index pairs for NaN runs that have
+    observed data on BOTH sides. Runs touching either end of the profile are skipped.
+    """
+    valid = np.asarray(valid, dtype=bool)
+    n = len(valid)
+    d = np.diff(np.concatenate([[0], (~valid).astype(np.int8), [0]]))
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0] - 1
+    return [(int(s), int(e)) for s, e in zip(starts, ends) if s > 0 and e < n - 1]
+
+
+def transect_slices(df):
+    """(start_row, stop_row) of each transect block in a Transect/CrossShore-indexed frame.
+    Every window and every gap is kept inside one transect, never across two."""
+    if not isinstance(df.index, pd.MultiIndex):
+        return [(0, len(df))]
+    codes = pd.factorize(df.index.get_level_values(0))[0]
+    cuts = np.flatnonzero(np.diff(codes)) + 1
+    edges = np.r_[0, cuts, len(codes)]
+    return [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
+
+
+def bounded_gap_lengths(mask_df):
+    m = np.asarray(mask_df, dtype=float) > 0.5
+    lengths = []
+    for a, b in transect_slices(mask_df):
+        for t in range(m.shape[1]):
+            lengths.extend(e - s + 1 for s, e in bounded_gaps(m[a:b, t]))
+    return np.asarray(lengths, dtype=int)
+
+
+def next_window_size(current_ws, remaining_mode, n_pts, step=15):
+    """Grow the window by at least `step`, and far enough that it can hold the most common
+    remaining bounded gap plus context on both sides. Capped at the profile length."""
+    ws = current_ws + step
+    if remaining_mode is not None:
+        while max_gap_for(ws) < remaining_mode and ws < n_pts:
+            ws += 1
+    return int(min(ws, n_pts))
+
+
+# ==========================================
+# 3. MODEL & TRAINING FUNCTIONS
 # ==========================================
 
 def define_L2R_functions():
@@ -173,19 +184,30 @@ def define_L2R_functions():
             self.dec_flat = layers.Flatten()
             self.dec_dense = layers.Dense(window_size, activation='linear')
             self.dec_reshape = layers.Reshape((window_size, 1))
+            # Keras 3 overwrites a "loss" key returned from a custom train_step with its own
+            # (empty) compiled-loss tracker and logs 0, so the masked MSE gets its own metric.
+            self.mse_tracker = keras.metrics.Mean(name="masked_mse")
             self.build((None, window_size, 2))
 
+        @property
+        def metrics(self):
+            return [self.mse_tracker]
+
         def call(self, x):
-            x = self.enc_conv1(x)
-            x = self.enc_conv2(x)
-            encoded = self.enc_conv3(x)
-            x = self.dec_tr1(encoded)
-            x = self.dec_tr2(x)
-            x = self.dec_tr3(x)
-            x = self.dec_flat(x)
-            x = self.dec_dense(x)
-            decoded = self.dec_reshape(x)
-            return decoded
+            data = x[..., 0:1]   # elevation channel (0 at masked points)
+            vis = x[..., 1:2]    # 1 = visible/observed, 0 = gap or MAE mask
+            h = self.enc_conv1(x)
+            h = self.enc_conv2(h)
+            encoded = self.enc_conv3(h)
+            h = self.dec_tr1(encoded)
+            h = self.dec_tr2(h)
+            h = self.dec_tr3(h)
+            h = self.dec_flat(h)
+            h = self.dec_dense(h)
+            decoded = self.dec_reshape(h)
+            # Observed points are passed straight through; the network's output is used
+            # ONLY at gaps / masked points, so the model can never alter measured data.
+            return vis * data + (1.0 - vis) * decoded
 
         def get_config(self):
             config = super(Denoise, self).get_config()
@@ -196,30 +218,28 @@ def define_L2R_functions():
         def from_config(cls, config):
             return cls(**config)
 
+        # data = (x_input, y_normalized, loss_weight, start, timestep)
+        # loss_weight = 1 only at hidden points that the loss should score
         def train_step(self, data):
-            x_input, y, mask, start_idx, t_step = data
+            x_input, y, w, start_idx, t_step = data
 
             with tf.GradientTape() as tape:
                 y_pred = self(x_input, training=True)
-                mse = tf.square(y_pred - y)
-                masked_mse = mse * (1.0 - mask)
-                loss = tf.reduce_sum(masked_mse) / (tf.reduce_sum(1.0 - mask) + 1e-6)
+                loss = tf.reduce_sum(tf.square(y_pred - y) * w) / (tf.reduce_sum(w) + 1e-6)
 
             trainable_vars = self.trainable_variables
             gradients = tape.gradient(loss, trainable_vars)
             self.optimizer.apply_gradients(zip(gradients, trainable_vars))
 
-            return {"loss": loss}
+            self.mse_tracker.update_state(loss)
+            return {"masked_mse": self.mse_tracker.result()}
 
         def test_step(self, data):
-            x, y, mask, start_idx, t_step = data
-
-            y_pred = self(x, training=False)
-            mse = tf.square(y_pred - y)
-            masked_mse = mse * (1.0 - mask)
-            loss = tf.reduce_sum(masked_mse) / (tf.reduce_sum(1.0 - mask) + 1e-6)
-
-            return {"loss": loss}
+            x_input, y, w, start_idx, t_step = data
+            y_pred = self(x_input, training=False)
+            loss = tf.reduce_sum(tf.square(y_pred - y) * w) / (tf.reduce_sum(w) + 1e-6)
+            self.mse_tracker.update_state(loss)
+            return {"masked_mse": self.mse_tracker.result()}
 
     class WindowReconCallback(keras.callbacks.Callback):
         """
@@ -228,7 +248,7 @@ def define_L2R_functions():
         """
         def __init__(self, sample_batch, window_size, stage_dir, plot_fn, plot_freq=5, total_epochs=30, stage_label=""):
             super().__init__()
-            self.x_input, self.y_true, self.mask, _, _ = sample_batch
+            self.x_input, self.y_true, _, _, _ = sample_batch
             self.window_size = window_size
             self.stage_dir = stage_dir
             self.plot_fn = plot_fn
@@ -239,11 +259,12 @@ def define_L2R_functions():
         def on_epoch_end(self, epoch, logs=None):
             current_epoch = epoch + 1
             if current_epoch == 1 or current_epoch % self.plot_freq == 0 or current_epoch == self.total_epochs:
-                y_pred = self.model.predict(self.x_input, verbose=0)
+                y_pred = self.model(self.x_input, training=False).numpy()
+                x_np = self.x_input.numpy()
                 self.plot_fn(
-                    x_input=self.x_input.numpy(),
+                    x_input=x_np,
                     y_true=self.y_true.numpy(),
-                    mask=self.mask.numpy(),
+                    mask=x_np[..., 1],          # visible-point channel
                     y_pred=y_pred,
                     window_size=self.window_size,
                     epoch=current_epoch,
@@ -252,88 +273,101 @@ def define_L2R_functions():
                     sample_idx=0
                 )
 
-    def gap_mask(x, mask_ratio):
-        length = tf.shape(x)[0]
-        gap_size = tf.cast(tf.cast(length, tf.float32) * mask_ratio, tf.int32)
-        gap_size = tf.maximum(gap_size, 1)
-        max_start = tf.maximum(length - gap_size, 0)
-
-        start = tf.random.uniform([], minval=0, maxval=max_start + 1, dtype=tf.int32)
-        range_idx = tf.range(length)
-        if_in_gap = tf.logical_and(range_idx >= start, range_idx < (start + gap_size))
-
-        gap_mask_tensor = tf.cast(if_in_gap, tf.float32)
-        gap_mask_tensor = tf.expand_dims(gap_mask_tensor, -1)
-        mask = 1 - gap_mask_tensor
-        x_masked = x * mask
-        return x_masked, mask
-
-    def random_mask(x, mask_ratio):
-        mask = tf.cast(tf.random.uniform(tf.shape(x)) > mask_ratio, tf.float32)
-        x_masked = x * mask
-        return x_masked, mask
-
-    def masking_layer(x, start, t_step):
-        window_size = tf.shape(x)[0]
-        x = tf.reshape(tf.cast(x, tf.float32), [window_size, 1])
-        mask_ratio = tf.random.uniform([], 0.1, 0.8)
-
-        use_gaps = tf.random.uniform([]) < 0.7
-        x_masked, mask = tf.cond(
-            use_gaps,
-            lambda: gap_mask(x, mask_ratio),
-            lambda: random_mask(x, mask_ratio)
-        )
-        x_input = tf.concat([x_masked, mask], axis=-1)
-        return x_input, x, mask, start, t_step
-
-    def prep_training(train_source_df, split_windows_idx, val_source_df, val_windows_idx, batch_size=16, random_seed=42):
+    def make_masking_fn(window_size, score_filled_points=False):
         """
-        Extracts training windows from the 80% training split and validation windows
-        from the dedicated held-out 10% validation split.
+        Builds the tf.data map function for one window size.
+
+        Synthetic gaps are always bounded: the first and last `ctx` points of every window
+        stay visible, matching how gaps are chosen at reconstruction time.
+
+        The window is normalized with the mean/std of its VISIBLE points only, so the model
+        predicts shape relative to the local level, and a "do nothing" output means
+        "local mean" instead of a global zero.
+
+        score_filled_points=False: points filled in earlier iterations are used as input
+        context but are not scored by the loss (only originally observed points are).
         """
-        def grab_windows(source_df, win_dict):
-            X, info = [], []
+        ctx = context_for(window_size)
+        max_gap = max_gap_for(window_size)
+        if max_gap < 1:
+            raise ValueError(f"window_size={window_size} too small for context={ctx}")
+
+        def masking_fn(x, orig_valid, start, t_step):
+            x = tf.reshape(tf.cast(x, tf.float32), [window_size, 1])
+            ov = tf.reshape(tf.cast(orig_valid, tf.float32), [window_size, 1])
+            idx = tf.range(window_size)
+
+            def contiguous():
+                g = tf.random.uniform([], 1, max_gap + 1, dtype=tf.int32)
+                s = tf.random.uniform([], ctx, window_size - ctx - g + 1, dtype=tf.int32)
+                return tf.logical_and(idx >= s, idx < s + g)
+
+            def scattered():
+                ratio = tf.random.uniform([], 0.1, 0.6)
+                inner = tf.logical_and(idx >= ctx, idx < window_size - ctx)
+                return tf.logical_and(tf.random.uniform([window_size]) < ratio, inner)
+
+            hidden = tf.cond(tf.random.uniform([]) < 0.7, contiguous, scattered)
+            hidden = tf.reshape(tf.cast(hidden, tf.float32), [window_size, 1])
+            vis = 1.0 - hidden
+
+            n_vis = tf.reduce_sum(vis) + 1e-6
+            mu = tf.reduce_sum(x * vis) / n_vis
+            sd = tf.sqrt(tf.reduce_sum(tf.square(x - mu) * vis) / n_vis)
+            sd = tf.maximum(sd, SD_FLOOR)
+            xn = (x - mu) / sd
+
+            w = hidden if score_filled_points else hidden * ov
+            x_input = tf.concat([xn * vis, vis], axis=-1)
+            return x_input, xn, w, start, t_step
+
+        return masking_fn
+
+    def prep_training(
+        train_source_df, train_orig_valid_df, split_windows_idx,
+        val_source_df, val_orig_valid_df, val_windows_idx,
+        window_size, batch_size=16, score_filled_points=False
+    ):
+        """
+        Windows come from the CURRENT (reconstructed) data, so the model sees earlier fills.
+        The matching original-observation mask travels with each window for the loss weight.
+        """
+        def grab_windows(source_df, valid_df, win_dict):
+            X, OV, starts, tsteps = [], [], [], []
             for t, spans in win_dict.items():
                 transect = source_df[t].values
+                ov = valid_df[t].values
                 for (start, stop) in spans:
                     X.append(transect[start:stop])
-                    info.append({'timestep': t, 'start': start, 'stop': stop})
-            return np.array(X, dtype="float32"), info
+                    OV.append(ov[start:stop])
+                    starts.append(start)
+                    tsteps.append(t)
+            return (np.array(X, dtype="float32").reshape(-1, window_size),
+                    np.array(OV, dtype="float32").reshape(-1, window_size),
+                    np.array(starts), np.array(tsteps))
 
-        X_train, info_train = grab_windows(train_source_df, split_windows_idx)
-        X_val, info_val = grab_windows(val_source_df, val_windows_idx)
+        Xtr, OVtr, s_tr, t_tr = grab_windows(train_source_df, train_orig_valid_df, split_windows_idx)
+        Xva, OVva, s_va, t_va = grab_windows(val_source_df, val_orig_valid_df, val_windows_idx)
+        print(f"Window count --- Train: {len(Xtr)}, Val: {len(Xva)}")
 
-        print(f"Window count (80% Train / 10% Held-out Val) --- Train: {len(X_train)}, Val: {len(X_val)}")
+        mask_fn = make_masking_fn(window_size, score_filled_points=score_filled_points)
 
-        def build_ds(X, info, shuffle=False):
-            if len(X) == 0:
-                print("0 windows found, non-nan segments are shorter than window size")
-
-            starts = np.array([i['start'] for i in info])
-            tsteps = np.array([i['timestep'] for i in info])
-            ds = tf.data.Dataset.from_tensor_slices((X, starts, tsteps))
-
+        def build_ds(X, OV, s, t, shuffle=False):
+            ds = tf.data.Dataset.from_tensor_slices((X, OV, s, t))
             if shuffle and len(X) > 0:
                 ds = ds.shuffle(buffer_size=len(X), reshuffle_each_iteration=True)
-
             return (
-                ds.map(masking_layer, num_parallel_calls=tf.data.AUTOTUNE)
+                ds.map(mask_fn, num_parallel_calls=tf.data.AUTOTUNE)
                 .batch(batch_size, drop_remainder=False)
                 .prefetch(tf.data.AUTOTUNE)
             )
 
-        train_ds = build_ds(X_train, info_train, shuffle=True)
-        val_ds = build_ds(X_val, info_val, shuffle=False)
-
-        return train_ds, val_ds, len(X_train), len(X_val)
+        return (build_ds(Xtr, OVtr, s_tr, t_tr, shuffle=True),
+                build_ds(Xva, OVva, s_va, t_va, shuffle=False),
+                len(Xtr), len(Xva))
 
     def window_split(start, stop, size, overlap):
         return [(i, i + size) for i in range(start, stop - size + 1, int(overlap))]
-
-    def is_gap_too_big(mask, window_size):
-        mask_str = "".join(mask.astype(int).astype(str))
-        return "0" * window_size in mask_str
 
     def run_MAE(
         window_size,
@@ -348,10 +382,9 @@ def define_L2R_functions():
     ):
         if model is None:
             model = Denoise(window_size=window_size)
-            model.compile(optimizer='adam')
         else:
             print("training on pre-existing model")
-            model.compile(optimizer='adam')
+        model.compile(optimizer='adam')
 
         callbacks = []
         if stage_dir is not None and plot_window_fn is not None:
@@ -379,137 +412,107 @@ def define_L2R_functions():
         )
         return model, history
 
-    def reconstruct_ds_with_MAE(model, current_df, active_mask_df, window_size, stride=5):
-        x_matrix = tf.convert_to_tensor(current_df.values, dtype=tf.float32)
-        transect_pts, tsteps = x_matrix.shape
-        mask_matrix = active_mask_df.values.astype(np.float32)
+    def _blend_edges(fill, left_anchor, right_anchor, zone=4):
+        """Linear ramp from the observed anchor into the prediction at both gap edges."""
+        g = len(fill)
+        if g <= 6:
+            return fill
+        f = fill.copy()
+        z = min(zone, g // 2)
+        for b in range(z):
+            a = (b + 1) / (z + 1)
+            f[b] = (1 - a) * left_anchor + a * fill[b]
+            f[g - 1 - b] = (1 - a) * right_anchor + a * fill[g - 1 - b]
+        return f
 
-        reconstructed_all = []
+    def reconstruct_ds_with_MAE(model, current_df, active_mask_df, window_size, stride=5, blend=True):
+        """
+        Fills only gaps that are bounded by data on both sides AND fit inside a window with
+        `context_for(window_size)` observed points on each side. Every window placement that
+        contains the whole gap plus that context (stepped by `stride`) is predicted, and the
+        predictions are averaged. Unfillable gaps stay NaN for a later, larger window.
+        """
+        window_size = int(window_size)
+        ctx = context_for(window_size)
+        max_gap = max_gap_for(window_size)
 
-        for i in range(tsteps):
-            x_1dim = x_matrix[:, i].numpy()
-            mask_1dim = mask_matrix[:, i]
-            valid_indices = np.where(mask_1dim == 1.0)[0]
-            last_valid_index = valid_indices[-1] if len(valid_indices) > 0 else -1
+        vals = current_df.to_numpy(dtype=float)
+        mask = np.asarray(active_mask_df, dtype=float) > 0.5
+        n_t = vals.shape[1]
+        out = np.where(mask, vals, np.nan)
+        slices = transect_slices(current_df)
 
-            full_recon = np.zeros_like(x_1dim)
-            counts = np.zeros_like(x_1dim)
+        sums = {}
+        batch, meta = [], []
 
-            batch_inputs = []
-            batch_meta = []
+        def flush():
+            if not batch:
+                return
+            preds = model(np.asarray(batch, dtype=np.float32), training=False).numpy()
+            preds = preds.reshape(len(batch), window_size)
+            for (t, s, gs, ge, mu, sd), p in zip(meta, preds):
+                seg = p[gs - s: ge - s + 1] * sd + mu
+                key = (t, gs, ge)
+                if key in sums:
+                    sums[key][0] += seg
+                    sums[key][1] += 1
+                else:
+                    sums[key] = [seg.astype(float), 1]
+            batch.clear()
+            meta.clear()
 
-            for start in range(0, transect_pts - window_size + 1, stride):
-                end = start + window_size
-                window_data = np.nan_to_num(x_1dim[start:end])
-                window_mask = mask_1dim[start:end]
-
-                is_already_full = np.all(window_mask == 1.0)
-                has_gap_inside = np.any(window_mask == 0.0)
-
-                if is_already_full:
-                    full_recon[start:end] = np.nansum([full_recon[start:end], window_data], axis=0)
-                    counts[start:end] += 1
-                    continue
-
-                if has_gap_inside:
-                    gap_indices = np.where(window_mask == 0.0)[0]
-                    total_real_data_pts = np.sum(window_mask == 1.0)
-                    has_any_local_context = total_real_data_pts >= 1
-
-                    full_gap_idx = start + gap_indices[0]
-                    g_start = full_gap_idx
-                    if is_gap_too_big(window_mask, window_size=window_size):
-                        while g_start > 0 and mask_1dim[g_start - 1] == 0.0:
-                            g_start -= 1
-                        g_end = start + gap_indices[-1]
-                        while g_end < transect_pts - 1 and mask_1dim[g_end + 1] == 0.0:
-                            g_end += 1
-                        gap_size = g_end - g_start + 1
-                        if gap_size > window_size:
+        for a, b in slices:
+            n_pts = b - a
+            if window_size > n_pts:
+                continue
+            for t in range(n_t):
+                v = mask[a:b, t]
+                x = np.where(v, vals[a:b, t], 0.0)
+                for gs, ge in bounded_gaps(v):
+                    if ge - gs + 1 > max_gap:
+                        continue
+                    lo = max(0, ge + ctx + 1 - window_size)
+                    hi = min(gs - ctx, n_pts - window_size)
+                    if hi < lo:
+                        continue  # too close to the profile end to fit context on both sides
+                    starts = sorted(set(range(lo, hi + 1, stride)) | {hi})
+                    for s in starts:
+                        wv = v[s:s + window_size]
+                        if wv[:gs - s].sum() < ctx or wv[ge - s + 1:].sum() < ctx:
                             continue
+                        wx = x[s:s + window_size]
+                        wvf = wv.astype(np.float32)
+                        n = wvf.sum()
+                        mu = float((wx * wvf).sum() / n)
+                        sd = max(float(np.sqrt((((wx - mu) ** 2) * wvf).sum() / n)), SD_FLOOR)
+                        batch.append(np.stack([((wx - mu) / sd) * wvf, wvf], axis=-1))
+                        # row positions stored in whole-column coordinates
+                        meta.append((t, a + s, a + gs, a + ge, mu, sd))
+                        if len(batch) >= RECON_BATCH:
+                            flush()
+        flush()
 
-                    has_bounds = (window_mask[0] == 1.0) and (window_mask[-1] == 1.0)
-                    left_bound = (window_mask[0] == 1.0) or (start > 0 and mask_1dim[start - 1] == 1.0)
-                    right_bound = (window_mask[-1] == 1.0) or (end < transect_pts and mask_1dim[end] == 1)
-                    both_sides_bounded = left_bound or right_bound
-                    is_bounded = both_sides_bounded or has_bounds
+        for (t, gs, ge), (ssum, c) in sums.items():
+            fill = ssum / c
+            if blend:
+                fill = _blend_edges(fill, vals[gs - 1, t], vals[ge + 1, t])
+            out[gs:ge + 1, t] = fill
 
-                    if has_any_local_context and is_bounded:
-                        batch_inputs.append(np.stack([window_data, window_mask], axis=-1))
-                        batch_meta.append((start, end, window_data, window_mask))
-
-            if batch_inputs:
-                batch_arr = np.asarray(batch_inputs, dtype=np.float32)
-                batch_preds = model(batch_arr, training=False).numpy().reshape(len(batch_inputs), window_size)
-                for (start, end, window_data, window_mask), model_recon in zip(batch_meta, batch_preds):
-                    recon_window = np.where(window_mask == 1.0, window_data, model_recon)
-                    full_recon[start:end] = np.nansum([full_recon[start:end], recon_window], axis=0)
-                    counts[start:end] += (window_mask == 0.0).astype(float)
-
-            raw_prediction = np.divide(
-                full_recon, counts, out=np.full_like(full_recon, np.nan), where=counts > 0
-            )
-            if last_valid_index != -1 and last_valid_index < len(raw_prediction) - 1:
-                raw_prediction[last_valid_index + 1:] = np.nan
-
-            final_transect = raw_prediction.copy()
-            is_gap = (mask_1dim == 0)
-            gap_changes = np.diff(is_gap.astype(int))
-
-            gap_starts = np.where(gap_changes == 1)[0] + 1
-            gap_ends = np.where(gap_changes == -1)[0]
-
-            if is_gap[0]:
-                gap_starts = np.insert(gap_starts, 0, 0)
-            if is_gap[-1]:
-                gap_ends = np.append(gap_ends, len(is_gap) - 1)
-
-            blend_zone = min(4, int(window_size / 4))
-            for g_start, g_end in zip(gap_starts, gap_ends):
-                current_gap_size = g_end - g_start + 1
-                if current_gap_size <= 6:
-                    continue
-                if g_start > blend_zone:
-                    anchor_val = x_1dim[g_start - 1]
-                    for b in range(blend_zone):
-                        idx = g_start + b
-                        if idx <= g_end and not np.isnan(raw_prediction[idx]):
-                            alpha = (b + 1) / (blend_zone + 1)
-                            final_transect[idx] = (1 - alpha) * anchor_val + alpha * raw_prediction[idx]
-                if g_end < len(x_1dim) - 1:
-                    right_anchor_idx = min(len(x_1dim) - 1, g_end + 1)
-                    if mask_1dim[right_anchor_idx] == 1.0:
-                        anchor_val = x_1dim[g_end + 1]
-                        for b in range(blend_zone):
-                            idx = g_end - b
-                            if idx >= g_start and not np.isnan(raw_prediction[idx]):
-                                alpha = (b + 1) / (blend_zone + 1)
-                                final_transect[idx] = (1 - alpha) * anchor_val + alpha * raw_prediction[idx]
-
-            final_transect = np.where(mask_1dim == 1.0, x_1dim, final_transect)
-            reconstructed_all.append(final_transect)
-
-        return pd.DataFrame(
-            np.stack(reconstructed_all, axis=1),
-            columns=current_df.columns,
-            index=current_df.index
-        )
+        return pd.DataFrame(out, index=current_df.index, columns=current_df.columns)
 
     def find_windows_of_data(df, window_size, overlap_stride):
-        window_idx = {}
-        for timestep, transect in df.items():
-            arg = transect.values
-            masked = np.ma.masked_invalid(arg)
-            clumps = np.ma.clump_unmasked(masked)
-            window_idx[timestep] = [(s.start, s.stop) for s in clumps]
-
+        """Windows that are completely non-NaN in df (df may include earlier fills)."""
+        slices = transect_slices(df)
         split_windows_idx = {}
-        for timestep in window_idx:
+        for timestep, column in df.items():
+            col_vals = column.values
             new_windows = []
-            for (start, stop) in window_idx[timestep]:
-                length = stop - start
-                if length >= window_size:
-                    new_windows.extend(window_split(start, stop, window_size, overlap_stride))
+            for a, b in slices:
+                clumps = np.ma.clump_unmasked(np.ma.masked_invalid(col_vals[a:b]))
+                for sl in clumps:
+                    if sl.stop - sl.start >= window_size:
+                        new_windows.extend(window_split(a + sl.start, a + sl.stop, window_size,
+                                                        max(1, overlap_stride)))
             split_windows_idx[timestep] = new_windows
         return split_windows_idx
 
@@ -524,7 +527,7 @@ def define_L2R_functions():
 
 
 # ==========================================
-# 3. PLOTTING FUNCTIONS
+# 4. PLOTTING FUNCTIONS
 # ==========================================
 
 def define_plotting_functions():
@@ -567,48 +570,35 @@ def define_plotting_functions():
                     label='Masked Gap' if idx_g == 0 else ""
                 )
 
+        pred_masked = np.where(m == 0.0, pred, np.nan)
         plt.plot(x_idx, truth, color='black', linestyle='--', linewidth=1.8, label='Ground Truth')
-        plt.plot(x_idx, pred, color='deeppink', linewidth=2.2, label='MAE Prediction')
+        plt.plot(x_idx, pred_masked, color='deeppink', linewidth=2.2, marker='o', markersize=3,
+                 label='MAE Prediction (masked points only)')
         plt.scatter(x_idx, observed, color='#1f77b4', s=30, zorder=4, label='Unmasked Input')
 
         prefix = f"{stage_label} | " if stage_label else ""
         plt.title(f"{prefix}Window Recon (Size: {window_size}) | Epoch: {epoch}", fontsize=12, fontweight='bold')
         plt.xlabel("Window Index")
-        plt.ylabel("Standardized Elevation")
+        plt.ylabel("Window-Normalized Elevation")
         plt.grid(True, linestyle=':', alpha=0.6)
         plt.legend(loc='best')
 
         tag = f"{stage_label}_" if stage_label else ""
         filename = f"val_recon_{tag}w{window_size}_epoch_{epoch:03d}.png"
-        filepath = os.path.join(stage_dir, filename)
-        plt.savefig(filepath, dpi=200, bbox_inches='tight')
+        plt.savefig(os.path.join(stage_dir, filename), dpi=200, bbox_inches='tight')
         plt.close()
 
-    def reeval_and_hist(active_mask_df, min_length, target_val=0, plot_histogram=True, stage_label="", savepath=""):
-        mask_matrix = active_mask_df.values
-        spatial_pts, tsteps = mask_matrix.shape
-        all_window_lengths = []
-
-        for col in range(tsteps):
-            column = mask_matrix[:, col]
-            is_target = (column == target_val)
-            bound = np.hstack(([False], is_target, [False]))
-            diffs = np.diff(bound.astype(int))
-
-            starts = np.where(diffs == 1)[0]
-            ends = np.where(diffs == -1)[0]
-            lengths = ends - starts
-
-            all_window_lengths.extend(lengths)
-
-        filtered_lengths = [l for l in all_window_lengths if l >= min_length]
+    def reeval_and_hist(active_mask_df, min_length, plot_histogram=True, stage_label="", savepath=""):
+        """Histogram of remaining BOUNDED gaps that the current window could not fill.
+        Returns the mode length, or None if none remain."""
+        lengths = bounded_gap_lengths(active_mask_df)
+        filtered_lengths = [int(l) for l in lengths if l >= min_length]
+        print(f"remaining bounded gaps: {len(lengths)} total, {len(filtered_lengths)} >= {min_length}")
         if not filtered_lengths:
-            print(f"No segments >= {min_length} found for {stage_label}.")
+            print(f"No bounded gaps >= {min_length} found for {stage_label}.")
             return None
 
-        freq_map = Counter(filtered_lengths)
-        mode_size = freq_map.most_common(1)[0][0]
-
+        mode_size = Counter(filtered_lengths).most_common(1)[0][0]
         print(f"mode: {mode_size}")
         print(f"max length: {max(filtered_lengths)}")
         print(f"min length: {min(filtered_lengths)}")
@@ -624,14 +614,12 @@ def define_plotting_functions():
                 alpha=0.7
             )
             plt.axvline(mode_size, color='black', linestyle='--', linewidth=2, label=f'Mode:{mode_size}')
-            plt.title(f'Distribution of Gap Segments ({stage_label})')
-            plt.xlabel('Segment Length')
+            plt.title(f'Distribution of Remaining Bounded Gaps ({stage_label})')
+            plt.xlabel('Gap Length')
             plt.ylabel('Frequency')
             plt.legend()
             plt.grid(axis='y', linestyle=':', alpha=0.6)
-            filename = f"histogram_{stage_label}.png"
-            filepath = os.path.join(savepath, filename)
-            plt.savefig(filepath, bbox_inches='tight')
+            plt.savefig(os.path.join(savepath, f"histogram_{stage_label}.png"), bbox_inches='tight')
             plt.close()
 
         return mode_size
@@ -645,37 +633,43 @@ def define_plotting_functions():
         include_dune=True,
         filename_prefix="profile_animation"
     ):
+        """
+        recon_df: lower beach only (rows >= LOWER_BEACH_START).
+        orig_df : either the full profile or the lower beach only.
+        """
         os.makedirs(stage_dir, exist_ok=True)
 
-        DUNE_OFFSET = 200
-        TOTAL_POINTS = 551
-
+        DUNE_OFFSET = LOWER_BEACH_START
         orig_data = orig_df.values
         recon_data = recon_df.values
+        n_lower = recon_data.shape[0]
+        TOTAL_POINTS = DUNE_OFFSET + n_lower
+        orig_is_full = orig_data.shape[0] == TOTAL_POINTS
 
         n_timesteps = orig_data.shape[1]
         x_coords = np.arange(TOTAL_POINTS)
 
         fig, ax = plt.subplots(figsize=(12, 5))
 
+        plot_orig = orig_data if (orig_is_full and include_dune) else (
+            orig_data[DUNE_OFFSET:] if orig_is_full else orig_data)
         all_valid = np.concatenate([
-            orig_data[~np.isnan(orig_data)],
+            plot_orig[~np.isnan(plot_orig)],
             recon_data[~np.isnan(recon_data)]
         ])
         y_min, y_max = (np.min(all_valid), np.max(all_valid)) if len(all_valid) > 0 else (-1.0, 1.0)
 
-        ax.set_xlim(0, TOTAL_POINTS)
+        ax.set_xlim(0 if include_dune else DUNE_OFFSET, TOTAL_POINTS)
         ax.set_ylim(y_min - 0.1, y_max + 0.1)
         ax.set_xlabel("Full Cross-shore Index")
-        ax.set_ylabel("Elevation (m)" if include_dune else "Demeaned Elevation (m)")
+        ax.set_ylabel("Elevation (m)")
 
-        label_recon = f'MAE-{window_size} Recon'
-        label_orig = 'Original Survey' + (' (with Dune)' if include_dune else ' (Demeaned Lower Beach)')
+        label_recon = f'MAE-{window_size} Gap Fill'
+        label_orig = 'Original Survey' + (' (with Dune)' if include_dune else ' (Lower Beach)')
 
         line_recon, = ax.plot([], [], color='deeppink', linewidth=2, label=label_recon)
-        line_orig, = ax.plot([], [], color='blue', alpha=0.6, label=label_orig)
-
-        ax.axvline(x=DUNE_OFFSET, color='black', linestyle=':', alpha=0.5, label='Dune Cutoff (index 200)')
+        line_orig, = ax.plot([], [], color='blue', alpha=0.8, label=label_orig)
+        ax.axvline(x=DUNE_OFFSET, color='black', linestyle=':', alpha=0.5)
 
         gap_spans = []
         gap_patch = plt.Rectangle((0, 0), 1, 1, fc="gray", alpha=0.3, label='Gaps')
@@ -690,57 +684,47 @@ def define_plotting_functions():
             y_orig_full = np.full(TOTAL_POINTS, np.nan)
             y_recon_full = np.full(TOTAL_POINTS, np.nan)
 
-            if orig_data.shape[0] == 351:
-                y_orig_full[DUNE_OFFSET:] = orig_data[:, frame]
-            else:
+            if orig_is_full:
                 y_orig_full[:] = orig_data[:, frame]
                 if not include_dune:
                     y_orig_full[:DUNE_OFFSET] = np.nan
+            else:
+                y_orig_full[DUNE_OFFSET:] = orig_data[:, frame]
 
-            recon_lower = recon_data[:, frame] if recon_data.shape[0] == 351 else recon_data[DUNE_OFFSET:, frame]
-
+            y_recon_full[DUNE_OFFSET:] = recon_data[:, frame]
             if include_dune:
                 y_recon_full[:DUNE_OFFSET] = y_orig_full[:DUNE_OFFSET]
-                y_recon_full[DUNE_OFFSET:] = recon_lower
-            else:
-                y_recon_full[DUNE_OFFSET:] = recon_lower
 
             is_gap = np.isnan(y_orig_full)
             is_gap[:DUNE_OFFSET] = False
-
             if np.any(is_gap):
                 diff = np.diff(is_gap.astype(int))
                 gap_starts = np.where(diff == 1)[0] + 1
                 gap_ends = np.where(diff == -1)[0] + 1
-
                 if is_gap[0]:
                     gap_starts = np.insert(gap_starts, 0, 0)
                 if is_gap[-1]:
                     gap_ends = np.append(gap_ends, TOTAL_POINTS - 1)
-
                 for start, end in zip(gap_starts, gap_ends):
-                    span = ax.axvspan(start, end, color='gray', alpha=0.25, zorder=0)
-                    gap_spans.append(span)
+                    gap_spans.append(ax.axvspan(start, end, color='gray', alpha=0.25, zorder=0))
 
-            line_recon.set_data(x_coords, y_recon_full)
+            y_fill_only = np.where(np.isnan(y_orig_full) & ~np.isnan(y_recon_full), y_recon_full, np.nan)
+            line_recon.set_data(x_coords, y_fill_only)
             line_orig.set_data(x_coords, y_orig_full)
-
-            mode_title = "With Dune (Mean Added)" if include_dune else "Demeaned (Dune Placeholder)"
+            mode_title = "Full Profile" if include_dune else "Lower Beach"
             ax.set_title(f"Reconstruction [{mode_title}] | Stage: MAE-{window_size} | Timestep: {frame}")
             return [line_orig, line_recon] + gap_spans
 
         anim = FuncAnimation(fig, update, frames=n_timesteps, interval=interval, blit=True)
-
-        video_path = os.path.join(stage_dir, f"{filename_prefix}_MAE{window_size}.gif")
-        anim.save(video_path, writer="pillow")
+        anim.save(os.path.join(stage_dir, f"{filename_prefix}_MAE{window_size}.gif"), writer="pillow")
         plt.close()
 
     def save_stage_loss_plot(history, window_size, stage_dir='stage_results', stage_label=""):
         os.makedirs(stage_dir, exist_ok=True)
         history_dict = history.history if hasattr(history, 'history') else history
 
-        loss = history_dict.get('loss', [])
-        val_loss = history_dict.get('val_loss', [])
+        loss = history_dict.get('masked_mse', history_dict.get('loss', []))
+        val_loss = history_dict.get('val_masked_mse', history_dict.get('val_loss', []))
         epochs = range(1, len(loss) + 1)
 
         if len(loss) == 0:
@@ -749,20 +733,18 @@ def define_plotting_functions():
 
         plt.figure(figsize=(8, 5))
         plt.plot(epochs, loss, color='#1f77b4', linestyle='-', linewidth=2, label='Training Loss')
-
         if val_loss:
             plt.plot(epochs, val_loss, color='#d62728', linestyle='--', linewidth=2, label='Validation Loss')
 
         title_prefix = f"{stage_label} — " if stage_label else ""
         plt.title(f'{title_prefix}Training Loss (Window Size: {window_size})', fontsize=14, fontweight='bold', pad=15)
         plt.xlabel('Epochs', fontsize=12)
-        plt.ylabel('Loss', fontsize=12)
+        plt.ylabel('Masked MSE (normalized units)', fontsize=12)
         plt.grid(True, linestyle='--', alpha=0.5)
         plt.legend(fontsize=11, loc='upper right')
 
         tag = f"{stage_label}_" if stage_label else ""
-        filename = f"loss_{tag}window_{window_size}.png"
-        filepath = os.path.join(stage_dir, filename)
+        filepath = os.path.join(stage_dir, f"loss_{tag}window_{window_size}.png")
         plt.savefig(filepath, dpi=300, bbox_inches='tight')
         plt.close()
         print(f"-> Successfully saved loss plot to: {filepath}")
@@ -776,12 +758,7 @@ def define_plotting_functions():
         tag="",
         max_iterations=10
     ):
-        """
-        Generates a 3-panel cross-shore space-time Hovmoller heatmap for a single transect:
-          1. Original Survey (gaps shown in white/gray)
-          2. Final Reconstructed Profile
-          3. Iteration-Filled Map (0 = original data, 1..N = iteration that filled the gap, NaN = unfilled)
-        """
+        """3-panel Hovmoller: original, reconstructed, and which iteration filled each cell."""
         os.makedirs(savepath, exist_ok=True)
 
         orig_vals = orig_transect_df.values
@@ -791,7 +768,6 @@ def define_plotting_functions():
         cross_shore = orig_transect_df.index.values
         n_tsteps = orig_vals.shape[1]
 
-        # Shared elevation color limits
         valid_elev = np.concatenate([
             orig_vals[~np.isnan(orig_vals)],
             recon_vals[~np.isnan(recon_vals)]
@@ -799,56 +775,29 @@ def define_plotting_functions():
         vmin, vmax = (np.percentile(valid_elev, 2), np.percentile(valid_elev, 98)) if len(valid_elev) > 0 else (-1.0, 1.0)
 
         fig, axes = plt.subplots(3, 1, figsize=(13, 11), sharex=True, sharey=True)
-
         cmap_elev = plt.cm.viridis.copy()
         cmap_elev.set_bad(color='#e0e0e0')
+        extent = [0, n_tsteps, cross_shore[-1], cross_shore[0]]
 
-        # Panel 1: Original Survey
-        im0 = axes[0].imshow(
-            orig_vals,
-            aspect='auto',
-            origin='upper',
-            extent=[0, n_tsteps, cross_shore[-1], cross_shore[0]],
-            cmap=cmap_elev,
-            vmin=vmin,
-            vmax=vmax
-        )
+        im0 = axes[0].imshow(orig_vals, aspect='auto', origin='upper', extent=extent,
+                             cmap=cmap_elev, vmin=vmin, vmax=vmax)
         axes[0].set_title(f"Transect {transect_id} ({tag}) — Original Survey (Gray = Missing Data)", fontweight='bold')
         axes[0].set_ylabel("Cross-Shore Index")
         fig.colorbar(im0, ax=axes[0], pad=0.01, label="Elevation (m)")
 
-        # Panel 2: Final Reconstructed Survey
-        im1 = axes[1].imshow(
-            recon_vals,
-            aspect='auto',
-            origin='upper',
-            extent=[0, n_tsteps, cross_shore[-1], cross_shore[0]],
-            cmap=cmap_elev,
-            vmin=vmin,
-            vmax=vmax
-        )
+        im1 = axes[1].imshow(recon_vals, aspect='auto', origin='upper', extent=extent,
+                             cmap=cmap_elev, vmin=vmin, vmax=vmax)
         axes[1].set_title(f"Transect {transect_id} ({tag}) — Final Reconstructed Profile", fontweight='bold')
         axes[1].set_ylabel("Cross-Shore Index")
         fig.colorbar(im1, ax=axes[1], pad=0.01, label="Elevation (m)")
 
-        # Panel 3: Iteration-Filled Map (0 = Original, 1..max_iterations = Iteration filled, NaN = Still Unfilled)
         cmap_iter = plt.cm.plasma.copy()
-        cmap_iter.set_under(color='#d9d9d9')  # 0 = Original observed data
-        cmap_iter.set_bad(color='#2b2b2b')    # NaN = Unfilled gap
-
-        im2 = axes[2].imshow(
-            stage_vals,
-            aspect='auto',
-            origin='upper',
-            extent=[0, n_tsteps, cross_shore[-1], cross_shore[0]],
-            cmap=cmap_iter,
-            vmin=0.5,
-            vmax=max_iterations + 0.5
-        )
-        axes[2].set_title(
-            f"Transect {transect_id} ({tag}) — Gap-Fill Stage Map (Light Gray = Original, Dark = Unfilled)",
-            fontweight='bold'
-        )
+        cmap_iter.set_under(color='#d9d9d9')
+        cmap_iter.set_bad(color='#2b2b2b')
+        im2 = axes[2].imshow(stage_vals, aspect='auto', origin='upper', extent=extent,
+                             cmap=cmap_iter, vmin=0.5, vmax=max_iterations + 0.5)
+        axes[2].set_title(f"Transect {transect_id} ({tag}) — Gap-Fill Stage Map (Light Gray = Original, Dark = Unfilled)",
+                          fontweight='bold')
         axes[2].set_ylabel("Cross-Shore Index")
         axes[2].set_xlabel("Timestep Index")
         cbar2 = fig.colorbar(im2, ax=axes[2], pad=0.01, ticks=range(1, max_iterations + 1))
@@ -869,66 +818,55 @@ def define_plotting_functions():
         Denoise_cls,
         savepath,
         iterations=10,
-        tag="test_10pct"
+        tag="test_10pct",
+        block_len=15
     ):
         """
-        Plots a 3-panel cross-shore diagnostic profile (X-axis = Cross-Shore Index):
-          1. Data Coverage (%): Original vs. Final Reconstructed valid point percentage
-          2. Elevation Variance / Std Dev (m): Original vs. Reconstructed temporal std dev
-          3. Cross-Shore Reconstruction RMSE (m): Evaluated by masking valid windows on the
-             test profiles so spatial error across the beach face & surf zone is quantified.
+        3-panel cross-shore diagnostic:
+          1. Coverage (%) original vs reconstructed
+          2. Temporal std dev original vs reconstructed
+          3. RMSE from hiding a bounded `block_len`-point block of real data in each survey
+             and refilling it with the saved model chain.
         """
         os.makedirs(savepath, exist_ok=True)
 
-        # Group by CrossShore index across all transects and timesteps
-        orig_cs = orig_df.groupby(level="CrossShore")
-        recon_cs = recon_df.groupby(level="CrossShore")
-
-        cross_shore_idx = orig_cs.mean().index.values
-
-        # 1. Coverage (%)
+        cross_shore_idx = orig_df.groupby(level="CrossShore").mean().index.values
         orig_cov = orig_df.notna().groupby(level="CrossShore").mean().mean(axis=1).values * 100.0
         recon_cov = recon_df.notna().groupby(level="CrossShore").mean().mean(axis=1).values * 100.0
-
-        # 2. Temporal Standard Deviation across cross-shore positions
         orig_std = orig_df.std(axis=1).groupby(level="CrossShore").mean().values
         recon_std = recon_df.std(axis=1).groupby(level="CrossShore").mean().values
 
-        # 3. Cross-Shore RMSE profile using controlled gap-masking on valid test segments
-        # (Does NOT alter recon_df; purely computes spatial RMSE along CrossShore)
         rng = np.random.default_rng(42)
-        synth_masked_df = orig_df.copy()
-        eval_mask = np.zeros(orig_df.shape, dtype=bool)
+        vals = orig_df.values.copy()
+        eval_mask = np.zeros(vals.shape, dtype=bool)
+        n_cols = vals.shape[1]
+        margin = 5
+        for a, b in transect_slices(orig_df):
+            for c in range(n_cols):
+                ok = ~np.isnan(vals[a:b, c])
+                candidates = [
+                    s for s in range(margin, (b - a) - block_len - margin)
+                    if ok[s - 1] and ok[s:s + block_len].all() and ok[s + block_len]
+                ]
+                if candidates:
+                    s = a + int(rng.choice(candidates))
+                    vals[s:s + block_len, c] = np.nan
+                    eval_mask[s:s + block_len, c] = True
 
-        vals = synth_masked_df.values
-        n_rows, n_cols = vals.shape
-        for c in range(n_cols):
-            valid_rows = np.where(~np.isnan(vals[:, c]))[0]
-            if len(valid_rows) > 30:
-                # Mask a contiguous 15-point block inside valid observations
-                start_pick = rng.choice(valid_rows[:-15])
-                block = np.arange(start_pick, min(start_pick + 15, n_rows))
-                actual_valid = block[~np.isnan(vals[block, c])]
-                vals[actual_valid, c] = np.nan
-                eval_mask[actual_valid, c] = True
-
-        current_eval_df = synth_masked_df.copy()
-        current_eval_mask = (~np.isnan(current_eval_df)).astype(float)
+        current_eval_df = pd.DataFrame(vals, index=orig_df.index, columns=orig_df.columns)
+        current_eval_mask = current_eval_df.notna().astype(float)
 
         for it in range(1, iterations + 1):
             mpath = os.path.join(modelsavepath, f"it{it}_L2R_MAE.keras")
             if not os.path.exists(mpath):
                 break
-            m = tf.keras.models.load_model(mpath, custom_objects={"Denoise": Denoise_cls})
+            m = tf.keras.models.load_model(mpath, custom_objects={"Denoise": Denoise_cls}, compile=False)
             current_eval_df = reconstruct_fn(
-                model=m,
-                current_df=current_eval_df,
-                active_mask_df=current_eval_mask,
-                window_size=m.window_size,
-                stride=5
+                model=m, current_df=current_eval_df, active_mask_df=current_eval_mask,
+                window_size=m.window_size, stride=5
             )
             current_eval_df.index = orig_df.index
-            current_eval_mask = (~np.isnan(current_eval_df)).astype(float)
+            current_eval_mask = current_eval_df.notna().astype(float)
             del m
             tf.keras.backend.clear_session()
             gc.collect()
@@ -937,11 +875,11 @@ def define_plotting_functions():
         sq_err[~eval_mask] = np.nan
         sq_err_df = pd.DataFrame(sq_err, index=orig_df.index, columns=orig_df.columns)
         cs_rmse = np.sqrt(sq_err_df.groupby(level="CrossShore").mean().mean(axis=1).values)
+        overall = np.sqrt(np.nanmean(sq_err))
+        print(f"Synthetic-gap RMSE ({tag}): {overall:.4f} m "
+              f"({np.isfinite(sq_err).sum()} of {eval_mask.sum()} hidden points refilled)")
 
-        # Plot 3-panel Cross-Shore Profile
         fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
-
-        # Top: Coverage
         axes[0].plot(cross_shore_idx, orig_cov, color='#1f77b4', linewidth=2, label='Original Coverage (%)')
         axes[0].plot(cross_shore_idx, recon_cov, color='deeppink', linewidth=2, label='Reconstructed Coverage (%)')
         axes[0].set_ylabel("Valid Data (%)")
@@ -950,16 +888,15 @@ def define_plotting_functions():
         axes[0].grid(True, linestyle=':', alpha=0.6)
         axes[0].legend(loc='lower left')
 
-        # Middle: Elevation Variance / Std Dev
         axes[1].plot(cross_shore_idx, orig_std, color='#1f77b4', linewidth=2, label='Original Elevation Std Dev (m)')
         axes[1].plot(cross_shore_idx, recon_std, color='deeppink', linestyle='--', linewidth=2, label='Reconstructed Elevation Std Dev (m)')
         axes[1].set_ylabel("Std Dev (m)")
         axes[1].grid(True, linestyle=':', alpha=0.6)
         axes[1].legend(loc='upper right')
 
-        # Bottom: Cross-Shore RMSE
-        axes[2].plot(cross_shore_idx, cs_rmse, color='#d62728', linewidth=2, label='Cross-Shore RMSE (m)')
-        axes[2].fill_between(cross_shore_idx, 0, cs_rmse, color='#d62728', alpha=0.15)
+        axes[2].plot(cross_shore_idx, cs_rmse, color='#d62728', linewidth=2,
+                     label=f'Cross-Shore RMSE (m), overall {overall:.3f} m')
+        axes[2].fill_between(cross_shore_idx, 0, np.nan_to_num(cs_rmse), color='#d62728', alpha=0.15)
         axes[2].set_ylabel("RMSE (m)")
         axes[2].set_xlabel("Cross-Shore Index")
         axes[2].grid(True, linestyle=':', alpha=0.6)
@@ -971,77 +908,6 @@ def define_plotting_functions():
         plt.close()
         print(f"-> Saved cross-shore error & variance profile to: {out_file}")
 
-    def plot_heldout_transect_profiles(
-        orig_full_transect_df,
-        recon_full_transect_df,
-        transect_id,
-        savepath,
-        n_snapshots=6
-    ):
-        """
-        Plots multi-timestep profile snapshots for a transect that was completely held out
-        of training, showing the real filled gaps (NO synthetic masking).
-        """
-        os.makedirs(savepath, exist_ok=True)
-
-        n_tsteps = orig_full_transect_df.shape[1]
-        # Pick timesteps that actually had gaps filled
-        orig_vals = orig_full_transect_df.values
-        recon_vals = recon_full_transect_df.values
-        gap_counts_per_t = np.sum(np.isnan(orig_vals[200:, :]) & ~np.isnan(recon_vals[200:, :]), axis=0)
-        candidate_t = np.where(gap_counts_per_t > 0)[0]
-
-        if len(candidate_t) == 0:
-            selected_t = np.linspace(0, n_tsteps - 1, min(n_snapshots, n_tsteps), dtype=int)
-        else:
-            idx_picks = np.linspace(0, len(candidate_t) - 1, min(n_snapshots, len(candidate_t)), dtype=int)
-            selected_t = candidate_t[idx_picks]
-
-        cols = 2
-        rows = int(np.ceil(len(selected_t) / cols))
-        fig, axes = plt.subplots(rows, cols, figsize=(14, 3.8 * rows), sharex=True)
-        axes = np.array(axes).reshape(-1)
-        x_coords = np.arange(orig_vals.shape[0])
-
-        for ax_idx, t_idx in enumerate(selected_t):
-            ax = axes[ax_idx]
-            y_orig = orig_vals[:, t_idx]
-            y_recon = recon_vals[:, t_idx]
-
-            # Highlight real natural gaps on lower beach (index >= 200)
-            is_gap = np.isnan(y_orig)
-            is_gap[:200] = False
-            if np.any(is_gap):
-                diff = np.diff(is_gap.astype(int))
-                g_starts = np.where(diff == 1)[0] + 1
-                g_ends = np.where(diff == -1)[0] + 1
-                if is_gap[0]:
-                    g_starts = np.insert(g_starts, 0, 0)
-                if is_gap[-1]:
-                    g_ends = np.append(g_ends, len(is_gap) - 1)
-                for g_i, (gs, ge) in enumerate(zip(g_starts, g_ends)):
-                    ax.axvspan(gs, ge, color='gray', alpha=0.25, label='Natural Gap' if g_i == 0 else "")
-
-            ax.plot(x_coords, y_recon, color='deeppink', linewidth=2.0, label='MAE Filled Profile')
-            ax.plot(x_coords, y_orig, color='#1f77b4', linewidth=1.5, alpha=0.8, label='Original Survey')
-            ax.axvline(x=200, color='black', linestyle=':', alpha=0.5)
-            ax.set_title(f"Timestep {t_idx} (Filled {gap_counts_per_t[t_idx]} pts)")
-            ax.set_ylabel("Elevation (m)")
-            ax.grid(True, linestyle=':', alpha=0.5)
-            if ax_idx == 0:
-                ax.legend(loc='lower left', fontsize=9)
-
-        for unused_ax in axes[len(selected_t):]:
-            unused_ax.axis('off')
-
-        fig.suptitle(f"Held-Out Transect {transect_id} — Natural Gap Reconstruction (No Synthetic Masking)", fontsize=14, fontweight='bold')
-        plt.tight_layout()
-        safe_id = str(transect_id).replace("/", "_")
-        out_file = os.path.join(savepath, f"heldout_transect_{safe_id}_filled_profiles.png")
-        plt.savefig(out_file, dpi=250, bbox_inches='tight')
-        plt.close()
-        print(f"-> Saved held-out transect profile snapshots to: {out_file}")
-
     return {
         "plot_training_window_recon": plot_training_window_recon,
         "reeval_and_hist": reeval_and_hist,
@@ -1049,12 +915,11 @@ def define_plotting_functions():
         "save_stage_loss_plot": save_stage_loss_plot,
         "plot_hovmoller_comparison": plot_hovmoller_comparison,
         "plot_cross_shore_error_and_variance": plot_cross_shore_error_and_variance,
-        "plot_heldout_transect_profiles": plot_heldout_transect_profiles,
     }
 
 
 # ==========================================
-# 4. UNPACK TOOLS, TRAINER & EVALUATORS
+# 5. UNPACK TOOLS, TRAINER & EVALUATORS
 # ==========================================
 
 L2R_tools = define_L2R_functions()
@@ -1072,30 +937,22 @@ save_stage_video_animation = plot_tools["save_stage_video_animation"]
 save_stage_loss_plot = plot_tools["save_stage_loss_plot"]
 plot_hovmoller_comparison = plot_tools["plot_hovmoller_comparison"]
 plot_cross_shore_error_and_variance = plot_tools["plot_cross_shore_error_and_variance"]
-plot_heldout_transect_profiles = plot_tools["plot_heldout_transect_profiles"]
-
 
 
 def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, savepath):
-    """
-    Plots the 80% Train / 10% Validation / 10% Test split across all transects and survey timesteps,
-    plus cross-shore valid-data coverage (%) for each split.
-    """
+    """Plots the Train / Validation / Test split across transects and timesteps,
+    plus cross-shore valid-data coverage (%) for each split."""
     os.makedirs(savepath, exist_ok=True)
     transects = list(selected_ds.index.get_level_values("Transect").unique())
     timesteps = list(selected_ds.columns)
     n_tran = len(transects)
     n_time = len(timesteps)
 
-    train_set = set(train_cols)
-    val_set = set(val_cols)
-    test_set = set(test_cols)
+    train_set, val_set, test_set = set(train_cols), set(val_cols), set(test_cols)
 
-    # Code matrix: 0 = missing/all-NaN survey, 1 = Train (80%), 2 = Val (10%), 3 = Test (10%)
     grid = np.zeros((n_tran, n_time), dtype=float)
     for r_idx, tid in enumerate(transects):
-        sub = selected_ds.xs(tid)
-        has_data = (~np.isnan(sub.values)).any(axis=0)
+        has_data = (~np.isnan(selected_ds.xs(tid).values)).any(axis=0)
         for c_idx, col in enumerate(timesteps):
             if not has_data[c_idx]:
                 grid[r_idx, c_idx] = 0.0
@@ -1110,9 +967,7 @@ def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, s
     from matplotlib.patches import Patch
 
     cmap = ListedColormap(["#EAEAEA", "#1f77b4", "#ff7f0e", "#2ca02c"])
-    fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(15, 8.5), gridspec_kw={"height_ratios": [2.2, 1.0]}
-    )
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 8.5), gridspec_kw={"height_ratios": [2.2, 1.0]})
 
     ax1.imshow(grid, aspect="auto", cmap=cmap, vmin=-0.5, vmax=3.5, interpolation="nearest")
     ax1.set_yticks(np.arange(n_tran))
@@ -1120,28 +975,25 @@ def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, s
     ax1.set_ylabel("Transect ID", fontsize=11)
     ax1.set_xlabel("Survey Timestep Index", fontsize=11)
     ax1.set_title(
-        f"Temporal Data Split Across Transects ? Train: {len(train_cols)} ({len(train_cols)/n_time:.1%}) | "
+        f"Temporal Data Split Across Transects — Train: {len(train_cols)} ({len(train_cols)/n_time:.1%}) | "
         f"Val: {len(val_cols)} ({len(val_cols)/n_time:.1%}) | Test: {len(test_cols)} ({len(test_cols)/n_time:.1%})",
         fontsize=12, fontweight="bold"
     )
-
-    legend_handles = [
-        Patch(facecolor="#1f77b4", label=f"Train ({len(train_cols)} surveys, {len(train_cols)/n_time:.1%})"),
-        Patch(facecolor="#ff7f0e", label=f"Validation ({len(val_cols)} surveys, {len(val_cols)/n_time:.1%})"),
-        Patch(facecolor="#2ca02c", label=f"Test ({len(test_cols)} surveys, {len(test_cols)/n_time:.1%})"),
+    ax1.legend(handles=[
+        Patch(facecolor="#1f77b4", label=f"Train ({len(train_cols)} surveys)"),
+        Patch(facecolor="#ff7f0e", label=f"Validation ({len(val_cols)} surveys)"),
+        Patch(facecolor="#2ca02c", label=f"Test ({len(test_cols)} surveys)"),
         Patch(facecolor="#EAEAEA", edgecolor="#BBBBBB", label="No Survey Data (All NaN)"),
-    ]
-    ax1.legend(handles=legend_handles, loc="upper right", frameon=True, fontsize=9)
+    ], loc="upper right", frameon=True, fontsize=9)
 
-    # Bottom panel: cross-shore valid-data coverage (%) per split
     cross_shore_idx = selected_ds.index.get_level_values("CrossShore").unique().values
     for label, cols, color in [
-        ("Train (80%)", train_cols, "#1f77b4"),
-        ("Validation (10%)", val_cols, "#ff7f0e"),
-        ("Test (10%)", test_cols, "#2ca02c"),
+        ("Train", train_cols, "#1f77b4"),
+        ("Validation", val_cols, "#ff7f0e"),
+        ("Test", test_cols, "#2ca02c"),
     ]:
-        sub_df = selected_ds[cols]
-        cov = (~np.isnan(sub_df.values)).reshape(n_tran, len(cross_shore_idx), len(cols)).mean(axis=(0, 2)) * 100.0
+        sub = selected_ds[cols].values
+        cov = (~np.isnan(sub)).reshape(n_tran, len(cross_shore_idx), len(cols)).mean(axis=(0, 2)) * 100.0
         ax2.plot(cross_shore_idx, cov, label=label, color=color, linewidth=1.8)
 
     ax2.set_xlabel("Cross-Shore Index", fontsize=11)
@@ -1155,117 +1007,128 @@ def plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, s
     out_path = os.path.join(savepath, "data_split_80_10_10_transects.png")
     plt.savefig(out_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
-    print(f"Saved 80/10/10 transect data-split plot to: {out_path}")
+    print(f"Saved data-split plot to: {out_path}")
 
 
-def train_MAE(
-    ds,
-    ds_orig,
-    exclude_tran,
-    num_training,
-    iterations,
-    window_size,
-    avg_mwl,
-    savepath,
-    modelsavepath,
-    train_frac=0.80,
-    val_frac=0.10,
-    random_seed=42,
-    initialmodel=None,
-    start_iteration=1,
-    initial_ds=None
-):
-    os.makedirs(savepath, exist_ok=True)
-    os.makedirs(modelsavepath, exist_ok=True)
-
-    # 1. Spatial selection: grab transects within [start_col, end_col]
+def select_transects(ds, num_training, exclude_tran):
+    """Spatial selection by transect number range, then optional exclusions."""
     if isinstance(num_training, (list, tuple)) and len(num_training) == 2:
-        start_col = float(num_training[0])
-        end_col = float(num_training[1])
+        start_col, end_col = float(num_training[0]), float(num_training[1])
 
         def extract_transect_num(name):
             match = re.search(r'(-?\d+\.?\d*)', str(name))
             return float(match.group(1)) if match else np.nan
 
-        t_names = ds.index.get_level_values(0)
-        row_nums = np.array([extract_transect_num(t) for t in t_names])
-        mask = (row_nums >= start_col) & (row_nums <= end_col)
-        selected_ds = ds[mask].copy()
+        row_nums = np.array([extract_transect_num(t) for t in ds.index.get_level_values(0)])
+        selected_ds = ds[(row_nums >= start_col) & (row_nums <= end_col)].copy()
     else:
         selected_ds = ds.copy()
 
     if selected_ds.empty or selected_ds.shape[1] == 0:
         raise ValueError(f"No valid transects in range {num_training}")
 
-    # Exclude any specified transect(s) (pass [] or None to include all, e.g., 7.3)
     if exclude_tran:
         exclude_list = exclude_tran if isinstance(exclude_tran, list) else [exclude_tran]
         exclude_list = [ex for ex in exclude_list if ex not in (None, "")]
         if exclude_list:
             all_transects = selected_ds.index.get_level_values("Transect").unique()
-            to_drop = [
-                t for t in all_transects
-                if any(str(ex) in str(t) for ex in exclude_list)
-            ]
+            to_drop = [t for t in all_transects if any(str(ex) in str(t) for ex in exclude_list)]
             if to_drop:
                 print(f"Excluding transects: {to_drop}")
                 selected_ds = selected_ds.drop(index=to_drop, level="Transect")
+    return selected_ds
 
+
+def make_split(columns, train_frac=0.80, val_frac=0.10, random_seed=42):
+    """Random timestep split. Saved to JSON by train_MAE so evaluation reuses the exact split."""
+    all_timesteps = list(columns)
+    train_cols, temp_cols = train_test_split(
+        all_timesteps, train_size=train_frac, random_state=random_seed, shuffle=True
+    )
+    val_cols, test_cols = train_test_split(
+        temp_cols, train_size=val_frac / (1.0 - train_frac), random_state=random_seed, shuffle=True
+    )
+    order = {c: i for i, c in enumerate(all_timesteps)}
+    return (sorted(train_cols, key=order.get),
+            sorted(val_cols, key=order.get),
+            sorted(test_cols, key=order.get))
+
+
+def _jsonable(cols):
+    return [c.item() if hasattr(c, "item") else c for c in cols]
+
+
+def load_split(path):
+    with open(path) as f:
+        s = json.load(f)
+    return s["train_cols"], s["val_cols"], s["test_cols"]
+
+
+def train_MAE(
+    ds,
+    ds_full,
+    exclude_tran,
+    num_training,
+    iterations,
+    window_size,
+    savepath,
+    modelsavepath,
+    train_frac=0.80,
+    val_frac=0.10,
+    random_seed=42,
+    epochs=30,
+    score_filled_points=False,
+    make_videos=True,
+    initialmodel=None,
+    start_iteration=1,
+    initial_ds=None
+):
+    """
+    ds      : lower-beach data (CrossShore >= LOWER_BEACH_START), raw elevation in m.
+    ds_full : full-profile data, only used for the with-dune video.
+
+    Each iteration trains on windows of the CURRENT training data, which includes the gaps
+    filled by earlier iterations. With score_filled_points=False (default), those filled
+    points are model input but the loss is computed only on originally observed points.
+    """
+    os.makedirs(savepath, exist_ok=True)
+    os.makedirs(modelsavepath, exist_ok=True)
+
+    selected_ds = select_transects(ds, num_training, exclude_tran)
     included_transects = selected_ds.index.get_level_values("Transect").unique().tolist()
     print("Included transects:", included_transects)
 
-    # Identify transects completely held out of training (outside [-12, 16.3] or excluded)
     all_available_transects = ds.index.get_level_values("Transect").unique().tolist()
     heldout_transects_list = [t for t in all_available_transects if t not in included_transects]
     print("Held-out transects (not used in training):", heldout_transects_list)
 
-    # 2. Random temporal split: 80% training, 10% held-out validation, 10% held-out testing
-    all_timesteps = list(selected_ds.columns)
-    train_cols, temp_cols = train_test_split(
-        all_timesteps,
-        train_size=train_frac,
-        random_state=random_seed,
-        shuffle=True
-    )
-    val_ratio_within_temp = val_frac / (1.0 - train_frac)
-    val_cols, test_cols = train_test_split(
-        temp_cols,
-        train_size=val_ratio_within_temp,
-        random_state=random_seed,
-        shuffle=True
-    )
+    train_cols, val_cols, test_cols = make_split(selected_ds.columns, train_frac, val_frac, random_seed)
+    n_all = selected_ds.shape[1]
+    print(f"Random timestep split (seed={random_seed}): {len(train_cols)} train ({len(train_cols)/n_all:.1%}), "
+          f"{len(val_cols)} val ({len(val_cols)/n_all:.1%}), {len(test_cols)} test ({len(test_cols)/n_all:.1%})")
 
-    col_order = {col: idx for idx, col in enumerate(selected_ds.columns)}
-    train_cols = sorted(train_cols, key=lambda c: col_order[c])
-    val_cols = sorted(val_cols, key=lambda c: col_order[c])
-    test_cols = sorted(test_cols, key=lambda c: col_order[c])
+    split_record = {
+        "train_cols": _jsonable(train_cols), "val_cols": _jsonable(val_cols), "test_cols": _jsonable(test_cols),
+        "included_transects": [str(t) for t in included_transects],
+        "random_seed": random_seed, "lower_beach_start": LOWER_BEACH_START,
+    }
+    for p in (savepath, modelsavepath):
+        with open(os.path.join(p, "data_split.json"), "w") as f:
+            json.dump(split_record, f, indent=1)
 
-    print(
-        f"Random timestep split (range {num_training}, seed={random_seed}): "
-        f"{len(train_cols)} train ({len(train_cols)/len(all_timesteps):.1%}), "
-        f"{len(val_cols)} val ({len(val_cols)/len(all_timesteps):.1%}), "
-        f"{len(test_cols)} test ({len(test_cols)/len(all_timesteps):.1%})"
-    )
-
-    plot_data_split_on_transects(
-        selected_ds=selected_ds,
-        train_cols=train_cols,
-        val_cols=val_cols,
-        test_cols=test_cols,
-        savepath=savepath
-    )
+    plot_data_split_on_transects(selected_ds, train_cols, val_cols, test_cols, savepath)
 
     training_ds = selected_ds[train_cols].copy()
     val_ds_heldout = selected_ds[val_cols].copy()
     test_ds_heldout = selected_ds[test_cols].copy()
 
-    if initial_ds is not None:
-        current_dataset = initial_ds.copy()
-    else:
-        current_dataset = training_ds.copy()
+    train_orig_valid = training_ds.notna().astype(float)
+    val_orig_valid = val_ds_heldout.notna().astype(float)
 
+    current_dataset = initial_ds.copy() if initial_ds is not None else training_ds.copy()
     current_val_dataset = val_ds_heldout.copy()
-    val_active_mask = (~np.isnan(current_val_dataset)).astype(float)
+    active_mask = current_dataset.notna().astype(float)
+    val_active_mask = current_val_dataset.notna().astype(float)
 
     resume_model = None
     if initialmodel is not None:
@@ -1275,322 +1138,233 @@ def train_MAE(
         else:
             raise ValueError("model given not valid")
 
-    active_mask = (~np.isnan(current_dataset)).astype(float)
-
-    # Track which iteration filled each cell (0 = originally present, 1..N = iteration filled, NaN = unfilled)
     train_fill_stage = pd.DataFrame(
         np.where(active_mask.values == 1.0, 0.0, np.nan),
-        index=current_dataset.index,
-        columns=current_dataset.columns
+        index=current_dataset.index, columns=current_dataset.columns
     )
 
+    n_pts = selected_ds.xs(included_transects[0]).shape[0]
     historical_stages_zoo = {}
     pipeline_history = {}
-    current_window_size = window_size
+    current_window_size = int(window_size)
 
-    # 3. Iterative training over the randomly selected 90% training timesteps
     for iteration in range(start_iteration, iterations + 1):
-        current_mode = None
         stage_name = f"stage_{iteration}_size_{current_window_size}"
         iter_label = f"iteration{iteration}_{stage_name}"
-        print(f"\n--- Iteration {iteration}/{iterations} | Window Size: {current_window_size} ---")
+        print(f"\n--- Iteration {iteration}/{iterations} | Window Size: {current_window_size} "
+              f"| context/side: {context_for(current_window_size)} | max fillable gap: {max_gap_for(current_window_size)} ---")
 
-        current_windows_idx = find_windows_of_data(
-            current_dataset,
-            window_size=current_window_size,
-            overlap_stride=int(current_window_size // 2)
-        )
-        if sum(len(v) for v in current_windows_idx.values()) == 0:
-            print(f"No valid training windows left for window_size={current_window_size}; stopping iterations early.")
-            break
-        
-        print("prepping training data")
-        val_windows_idx = find_windows_of_data(
-            current_val_dataset,
-            window_size=current_window_size,
-            overlap_stride=int(current_window_size // 2)
-        )
+        stride = max(1, current_window_size // 2)
+        current_windows_idx = find_windows_of_data(current_dataset, current_window_size, stride)
+        val_windows_idx = find_windows_of_data(current_val_dataset, current_window_size, stride)
+
         tf_train, tf_val, n_train_win, n_val_win = prep_training(
-            train_source_df=current_dataset,
+            train_source_df=current_dataset, train_orig_valid_df=train_orig_valid,
             split_windows_idx=current_windows_idx,
-            val_source_df=current_val_dataset,
+            val_source_df=current_val_dataset, val_orig_valid_df=val_orig_valid,
             val_windows_idx=val_windows_idx,
-            batch_size=16,
-            random_seed=random_seed
+            window_size=current_window_size, batch_size=16,
+            score_filled_points=score_filled_points
         )
-
         if n_train_win == 0 or n_val_win == 0:
-            print(f"Stopping early at iteration {iteration}: empty split (n_train={n_train_win}, n_val={n_val_win}) for window_size={current_window_size}.")
+            print(f"Stopping early at iteration {iteration}: n_train={n_train_win}, n_val={n_val_win} "
+                  f"for window_size={current_window_size}.")
             break
 
         print("training model")
         trained_model, history = run_MAE(
-            window_size=current_window_size,
-            train_ds=tf_train,
-            val_ds=tf_val,
-            epochs=30,
-            model=resume_model,
-            stage_dir=savepath,
-            plot_window_fn=plot_training_window_recon,
-            plot_freq=5,
-            stage_label=iter_label
+            window_size=current_window_size, train_ds=tf_train, val_ds=tf_val, epochs=epochs,
+            model=resume_model, stage_dir=savepath, plot_window_fn=plot_training_window_recon,
+            plot_freq=5, stage_label=iter_label
         )
         resume_model = None
 
+        modelpath = os.path.join(modelsavepath, f"it{iteration}_L2R_MAE.keras")
+        trained_model.save(modelpath)
+        print(f"trained model saved to: {modelpath}")
+
         print("reconstructing training timesteps")
         reconstructed_df = reconstruct_ds_with_MAE(
-            model=trained_model,
-            current_df=current_dataset,
-            active_mask_df=active_mask,
-            window_size=current_window_size,
-            stride=5
+            model=trained_model, current_df=current_dataset, active_mask_df=active_mask,
+            window_size=current_window_size, stride=5
         )
         reconstructed_df.index = current_dataset.index
 
-        # Record newly filled cells in train_fill_stage
-        newly_filled = np.isnan(train_fill_stage.values) & (~np.isnan(reconstructed_df.values))
-        #train_fill_stage.values[newly_filled] = float(iteration)
-        stage_arg=train_fill_stage.to_numpy(copy=True)
-        stage_arg[newly_filled]=float(iteration)
-        train_fill_stage=pd.DataFrame(stage_arg,index=train_fill_stage.index,columns=train_fill_stage.columns)
+        newly_filled = np.isnan(train_fill_stage.values) & ~np.isnan(reconstructed_df.values)
+        stage_arg = train_fill_stage.to_numpy(copy=True)
+        stage_arg[newly_filled] = float(iteration)
+        train_fill_stage = pd.DataFrame(stage_arg, index=train_fill_stage.index, columns=train_fill_stage.columns)
+        print(f"filled {int(newly_filled.sum())} training points this iteration")
 
         historical_stages_zoo[stage_name] = reconstructed_df.copy()
 
-        print("plotting error and loss")
-        save_stage_loss_plot(
-            history=history,
-            window_size=current_window_size,
-            stage_dir=savepath,
-            stage_label=iter_label
-        )
+        save_stage_loss_plot(history, current_window_size, stage_dir=savepath, stage_label=iter_label)
         plt.close('all')
 
         pipeline_history[current_window_size] = {
-            "model_path": modelsavepath,
+            "model_path": modelpath,
             "history": history.history if hasattr(history, 'history') else history,
-            "dataset_after_stage": reconstructed_df.copy()
         }
 
-        all_id = reconstructed_df.index.get_level_values(0).unique()
-        sample_transect_id = all_id[0]
-        print(f"video of reconstruction at sample transect {sample_transect_id}")
-
-        orig_full_mean_df = ds_orig[train_cols]
-        recon_mean_df = add_mean(reconstructed_df, avg_mwl=avg_mwl.loc[train_cols])
-        save_stage_video_animation(
-            orig_df=orig_full_mean_df.xs(sample_transect_id),
-            recon_df=recon_mean_df.xs(sample_transect_id),
-            window_size=current_window_size,
-            stage_dir=savepath,
-            interval=500,
-            include_dune=True,
-            filename_prefix=f'tran_{sample_transect_id}_full_profile_w_dune'
-        )
-        save_stage_video_animation(
-            orig_df=training_ds.xs(sample_transect_id),
-            recon_df=reconstructed_df.xs(sample_transect_id),
-            window_size=current_window_size,
-            stage_dir=savepath,
-            interval=500,
-            include_dune=False,
-            filename_prefix=f'tran_{sample_transect_id}_demeaned_profile_no_dune'
-        )
+        if make_videos:
+            sample_transect_id = reconstructed_df.index.get_level_values(0).unique()[0]
+            print(f"video of reconstruction at sample transect {sample_transect_id}")
+            save_stage_video_animation(
+                orig_df=ds_full[train_cols].xs(sample_transect_id),
+                recon_df=reconstructed_df.xs(sample_transect_id),
+                window_size=current_window_size, stage_dir=savepath, interval=500, include_dune=True,
+                filename_prefix=f'tran_{sample_transect_id}_full_profile_w_dune'
+            )
+            save_stage_video_animation(
+                orig_df=training_ds.xs(sample_transect_id),
+                recon_df=reconstructed_df.xs(sample_transect_id),
+                window_size=current_window_size, stage_dir=savepath, interval=500, include_dune=False,
+                filename_prefix=f'tran_{sample_transect_id}_lower_beach'
+            )
 
         current_dataset = reconstructed_df
-        active_mask = (~np.isnan(current_dataset)).astype(float)
+        active_mask = current_dataset.notna().astype(float)
 
-        reconstructed_val_df = reconstruct_ds_with_MAE(
-            model=trained_model,
-            current_df=current_val_dataset,
-            active_mask_df=val_active_mask,
-            window_size=current_window_size,
-            stride=5
+        current_val_dataset = reconstruct_ds_with_MAE(
+            model=trained_model, current_df=current_val_dataset, active_mask_df=val_active_mask,
+            window_size=current_window_size, stride=5
         )
-        reconstructed_val_df.index = current_val_dataset.index
-        current_val_dataset = reconstructed_val_df
-        val_active_mask = (~np.isnan(current_val_dataset)).astype(float)
+        current_val_dataset.index = val_ds_heldout.index
+        val_active_mask = current_val_dataset.notna().astype(float)
 
-        floor = current_window_size + 10
         current_mode = reeval_and_hist(
-            active_mask_df=active_mask,
-            min_length=floor,
-            target_val=0,
-            plot_histogram=True,
-            stage_label=iter_label,
-            savepath=savepath
+            active_mask_df=active_mask, min_length=max_gap_for(current_window_size) + 1,
+            plot_histogram=True, stage_label=iter_label, savepath=savepath
         )
         plt.close('all')
 
-        if iteration < iterations:
-            if current_mode is not None:
-                if current_mode <= current_window_size:
-                    current_window_size = current_window_size + 15
-                else:
-                    current_window_size = int(current_mode)
-            else:
-                current_window_size = current_window_size + 15
-
-        modelname = f"it{iteration}_L2R_MAE"
-        modelpath = os.path.join(modelsavepath, f"{modelname}.keras")
-        trained_model.save(modelpath)
-        print(f"trained model saved to: {modelpath}")
-        print(f"iteration {iteration} done, next window size: {current_window_size}")
-
-        del trained_model
-        del tf_train
-        del tf_val
+        del trained_model, tf_train, tf_val
         tf.keras.backend.clear_session()
         gc.collect()
 
-    # 4. Generate Space-Time Hovmoller Heatmaps for training transects
+        if len(bounded_gap_lengths(active_mask)) == 0:
+            print("No bounded gaps left in the training data; stopping.")
+            break
+        if iteration < iterations:
+            if current_window_size >= n_pts:
+                print("Window already spans the whole lower beach; stopping.")
+                break
+            current_window_size = next_window_size(current_window_size, current_mode, n_pts)
+        print(f"iteration {iteration} done, next window size: {current_window_size}")
+
     hov_dir = os.path.join(savepath, "hovmoller_plots")
     for t_id in included_transects:
         plot_hovmoller_comparison(
-            orig_transect_df=training_ds.xs(t_id),
-            recon_transect_df=current_dataset.xs(t_id),
-            fill_stage_transect_df=train_fill_stage.xs(t_id),
-            transect_id=t_id,
-            savepath=hov_dir,
-            tag="train_90pct",
-            max_iterations=iterations
+            orig_transect_df=training_ds.xs(t_id), recon_transect_df=current_dataset.xs(t_id),
+            fill_stage_transect_df=train_fill_stage.xs(t_id), transect_id=t_id,
+            savepath=hov_dir, tag="train_80pct", max_iterations=iterations
         )
 
-    return (
-        current_dataset,
-        test_ds_heldout,
-        heldout_transects_list,
-        pipeline_history,
-        historical_stages_zoo,
-        current_window_size
-    )
+    return (current_dataset, test_ds_heldout, heldout_transects_list,
+            pipeline_history, historical_stages_zoo, current_window_size)
 
 
-def evaluate_on_test_timesteps(test_df, orig_test_df, modelsavepath, iterations=10, stride=5, savepath=None):
-    """
-    Applies the saved iterative L2R MAE models sequentially to the held-out 10% test timesteps,
-    then generates Hovmoller heatmaps and the Cross-Shore Error & Variance profile.
-    """
+def reconstruct_with_model_chain(df, modelsavepath, iterations=10, stride=5, prefix="L2R", verbose=True):
+    """Apply it1..itN models in order (each later model sees earlier fills).
+    Returns (reconstructed_df, fill_stage_df)."""
+    current = df.copy()
+    mask = current.notna().astype(float)
+    fill_stage = pd.DataFrame(np.where(mask.values == 1.0, 0.0, np.nan), index=df.index, columns=df.columns)
+
+    for it in range(1, iterations + 1):
+        mpath = os.path.join(modelsavepath, f"it{it}_{prefix}_MAE.keras")
+        if not os.path.exists(mpath):
+            if verbose:
+                print(f"Stopping chain: {mpath} not found.")
+            break
+        model = tf.keras.models.load_model(mpath, custom_objects={"Denoise": Denoise}, compile=False)
+        ws = int(model.window_size)
+        current = reconstruct_ds_with_MAE(model=model, current_df=current, active_mask_df=mask,
+                                          window_size=ws, stride=stride)
+        current.index = df.index
+        newly = np.isnan(fill_stage.values) & ~np.isnan(current.values)
+        arr = fill_stage.to_numpy(copy=True)
+        arr[newly] = float(it)
+        fill_stage = pd.DataFrame(arr, index=df.index, columns=df.columns)
+        mask = current.notna().astype(float)
+        if verbose:
+            print(f"  iteration {it} (window {ws}): filled {int(newly.sum())} points")
+        del model
+        tf.keras.backend.clear_session()
+        gc.collect()
+    return current, fill_stage
+
+
+def evaluate_on_test_timesteps(test_df, modelsavepath, iterations=10, stride=5, savepath=None):
+    """Apply the saved model chain to the held-out test timesteps, then plot Hovmollers
+    and the cross-shore error & variance profile."""
     print("\n==========================================")
     print("EVALUATING ON HELD-OUT 10% TEST TIMESTEPS")
     print("==========================================")
 
-    current_test_df = test_df.copy()
-    test_mask = (~np.isnan(current_test_df)).astype(float)
-    test_fill_stage = pd.DataFrame(
-        np.where(test_mask.values == 1.0, 0.0, np.nan),
-        index=current_test_df.index,
-        columns=current_test_df.columns
+    current_test_df, test_fill_stage = reconstruct_with_model_chain(
+        test_df, modelsavepath, iterations=iterations, stride=stride
     )
-
-    for iteration in range(1, iterations + 1):
-        modelpath = os.path.join(modelsavepath, f"it{iteration}_L2R_MAE.keras")
-        if not os.path.exists(modelpath):
-            print(f"Stopping test evaluation: {modelpath} not found.")
-            break
-
-        model = tf.keras.models.load_model(modelpath, custom_objects={"Denoise": Denoise})
-        ws = model.window_size
-        print(f"Test Eval | Iteration {iteration}/{iterations} (window_size={ws})")
-
-        current_test_df = reconstruct_ds_with_MAE(
-            model=model,
-            current_df=current_test_df,
-            active_mask_df=test_mask,
-            window_size=ws,
-            stride=stride
-        )
-        current_test_df.index = test_df.index
-
-        #newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
-        #stage_arg = test_fill_stage.to_numpy(copy=True)
-        stage_arg[newly_filled] = float(iteration)
-        test_fill_stage = pd.DataFrame(stage_arg, index=test_fill_stage.index, columns=test_fill_stage.columns)
-        newly_filled = np.isnan(test_fill_stage.values) & (~np.isnan(current_test_df.values))
-        stage_arg = test_fill_stage.to_numpy(copy=True)
-        stage_arg[newly_filled] = float(iteration)
-        test_fill_stage = pd.DataFrame(stage_arg, index=test_fill_stage.index, columns=test_fill_stage.columns)
-        test_mask = (~np.isnan(current_test_df)).astype(float)
-
-        del model
-        tf.keras.backend.clear_session()
-        gc.collect()
 
     if savepath is not None:
         os.makedirs(savepath, exist_ok=True)
-        pkl_out = os.path.join(savepath, "test_10pct_reconstructed.pkl")
-        csv_out = os.path.join(savepath, "test_10pct_reconstructed.csv")
-        current_test_df.to_pickle(pkl_out)
-        current_test_df.to_csv(csv_out)
-        print(f"Saved held-out 10% test reconstructions to:\n  {pkl_out}\n  {csv_out}")
+        current_test_df.to_pickle(os.path.join(savepath, "test_10pct_reconstructed.pkl"))
+        current_test_df.to_csv(os.path.join(savepath, "test_10pct_reconstructed.csv"))
+        test_fill_stage.to_pickle(os.path.join(savepath, "test_10pct_fill_stage.pkl"))
+        print(f"Saved held-out test reconstructions to {savepath}")
 
-        # Generate Cross-Shore Error & Variance Profile on the 10% test timesteps
+        hov_dir = os.path.join(savepath, "hovmoller_plots_test")
+        for t_id in test_df.index.get_level_values("Transect").unique():
+            plot_hovmoller_comparison(
+                orig_transect_df=test_df.xs(t_id), recon_transect_df=current_test_df.xs(t_id),
+                fill_stage_transect_df=test_fill_stage.xs(t_id), transect_id=t_id,
+                savepath=hov_dir, tag="test_10pct", max_iterations=iterations
+            )
+
         plot_cross_shore_error_and_variance(
-            orig_df=orig_test_df,
-            recon_df=current_test_df,
-            modelsavepath=modelsavepath,
-            reconstruct_fn=reconstruct_ds_with_MAE,
-            Denoise_cls=Denoise,
-            savepath=savepath,
-            iterations=iterations,
-            tag="test_10pct"
+            orig_df=test_df, recon_df=current_test_df, modelsavepath=modelsavepath,
+            reconstruct_fn=reconstruct_ds_with_MAE, Denoise_cls=Denoise,
+            savepath=savepath, iterations=iterations, tag="test_10pct"
         )
 
     return current_test_df
 
 
-
 # ==========================================
-# 5. MAIN EXECUTION
+# 6. MAIN EXECUTION
 # ==========================================
 
 if __name__ == "__main__":
     # --- Update base_dir to match your HPC cluster's mount point ---
     base_dir = "/rsstu/users/k/kanarde/MasonBEAST"
+    run_name = "window_norm_lowerbeach"   # new folder so earlier results are not overwritten
 
-    modelsavepath = os.path.join(base_dir, "data/trained_models/testing_standardization/dense1820_linearactivation/")
-    savepath = os.path.join(base_dir, "data/testingtime1/testing_standardization/dense1820_linearactivation/")
+    modelsavepath = os.path.join(base_dir, f"data/trained_models/{run_name}/dense1820_L2R/")
+    savepath = os.path.join(base_dir, f"data/testingtime1/{run_name}/dense1820_L2R/")
     transect_1702827001820_path = os.path.join(base_dir, "data/DEMs/1702827001820/Transects/alongshore_transects.mat")
-    figpath1820 = os.path.join(savepath, "1702827001820/Figures/")
 
-    # Load and sort transects
-    tran1702827001820 = loadNprep(transect_1702827001820_path)
-    sorted_1820_dict = sort_transects(tran1702827001820, descending=True)
+    ds_full_1820, ds_lower_1820 = build_datasets(transect_1702827001820_path)
 
-    # Standardize to baseline
-    disp_dict, mean_dict = standardize_to_baseline(
-        sorted_1820_dict, start_x=200, target_baseline=0.0
-    )
-    sorted_1820 = pd.concat(sorted_1820_dict)
-    sorted_1820.index.names = ["Transect", "CrossShore"]
-
-    ds1820_demeaned = pd.concat(disp_dict)
-    ds1820_demeaned.index.names = ["Transect", "CrossShore"]
-
-    avg_mwl1820 = pd.DataFrame(mean_dict)
-
-    # 1. Train on random 90% of timesteps across all transects in [-12, 16.3] (including 7.3)
-    recon_train_df, test_ds_heldout, heldout_transects_list, history, zoo, fnal_ws = train_MAE(
-        ds=ds1820_demeaned,
-        ds_orig=sorted_1820,
+    recon_train_df, test_ds_heldout, heldout_transects_list, history, zoo, final_ws = train_MAE(
+        ds=ds_lower_1820,
+        ds_full=ds_full_1820,
         exclude_tran=[],          # Include transect 7.3
         num_training=[-12, 16.3],
         iterations=10,
         window_size=10,
-        avg_mwl=avg_mwl1820,
         savepath=savepath,
         modelsavepath=modelsavepath,
         train_frac=0.80,
-        val_frac=0.10,          # Random 90% timesteps train, 10% timesteps test
+        val_frac=0.10,
         random_seed=42,
+        epochs=30,
+        score_filled_points=False,
     )
 
-    # Save the 90% training reconstruction
     recon_train_df.to_pickle(os.path.join(savepath, "train_80pct_reconstructed.pkl"))
 
-    # 2. Reconstruct the held-out 10% test timesteps + plot Cross-Shore Error & Variance profile
-    recon_test_df = evaluate_on_test_timesteps(
+    evaluate_on_test_timesteps(
         test_df=test_ds_heldout,
-        orig_test_df=test_ds_heldout,
         modelsavepath=modelsavepath,
         iterations=10,
         stride=5,
