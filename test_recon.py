@@ -16,7 +16,7 @@ BASE_DIR = "/rsstu/users/k/kanarde/MasonBEAST"
 MAT_PATH = os.path.join(
     BASE_DIR, "data/DEMs/1702827001820/Transects/alongshore_transects.mat"
 )
-FINAL_WINDOW_SIZE = 100  # Window size at iteration 10 (10 -> 20 -> ... -> 100)
+FINAL_WINDOW_SIZE = 175  # Window size at iteration 10
 STRIDE = 5
 RANDOM_SEED = 42
 TRAIN_FRAC = 0.80
@@ -262,6 +262,9 @@ for pipe_name, cfg in PIPELINES.items():
         model_path, custom_objects=custom_objects, compile=False
     )
 
+    inferred_ws = trained_model.input_shape[1] if isinstance(trained_model.input_shape, tuple) and trained_model.input_shape[1] is not None else FINAL_WINDOW_SIZE
+    print(f"  [{pipe_name}] Using model window_size={inferred_ws}")
+
     reconstructed_transects = {}
     for transect_name, transect_df in sorted_alongshore.items():
         print(f"  [{pipe_name}] Predicting & plotting {transect_name} ...")
@@ -270,7 +273,7 @@ for pipe_name, cfg in PIPELINES.items():
             mae_pipe=mae_pipe,
             model=trained_model,
             transect_df=wrapped_df,
-            window_size=FINAL_WINDOW_SIZE,
+            window_size=inferred_ws,
             stride=STRIDE,
         )
         recon_transect = recon_wrapped.droplevel("Transect")
