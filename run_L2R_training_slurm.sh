@@ -30,7 +30,7 @@ mkdir -p $MPLCONFIGDIR
 
 echo "Job $SLURM_JOB_ID started on $(hostname) at $(date)"
 nvidia-smi
-python -u MAE_HPC_L2R.py
+python -u MAE_HPC_L2R_normperwindow.py
 conda deactivate
 echo "Job finished at $(date)"
 
