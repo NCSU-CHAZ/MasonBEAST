@@ -27,6 +27,6 @@ export MPLCONFIGDIR=/tmp/$USER/mpl_cache
 mkdir -p $MPLCONFIGDIR
 
 echo "CPU Job $SLURM_JOB_ID started on $(hostname) at $(date)"
-python -u predict_test_10pct.py
+python -u test_recon.py
 conda deactivate
 echo "CPU Job finished at $(date)"
