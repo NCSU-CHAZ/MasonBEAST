@@ -32,7 +32,7 @@ from tensorflow.keras.models import Model
 # ==========================================
 
 LOWER_BEACH_START = 200   # only cross-shore index >= this is trained on and reconstructed
-SD_FLOOR = 0.02           # m; floor on the per-window std so near-flat windows don't blow up
+SD_FLOOR = 0.10           # m; floor on the per-window std so near-flat windows don't blow up
 RECON_BATCH = 2048        # windows per model call during reconstruction
 
 
