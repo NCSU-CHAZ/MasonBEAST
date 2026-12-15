@@ -25,7 +25,7 @@ mkdir -p $MPLCONFIGDIR
 echo "Job $SLURM_JOB_ID started on $(hostname) at $(date)"
 
 echo "=== Step 1: reconstruct the held-out test surveys with the demean model chain ==="
-python -u test_recon_demean.py || { echo "test_recon_demean.py failed"; exit 1; }
+python -u test_recon.py || { echo "test_recon_demean.py failed"; exit 1; }
 
 echo "=== Step 2: MATLAB-style cross-shore plots for every test survey ==="
 python -u plotrecon_matlab_style.py \
