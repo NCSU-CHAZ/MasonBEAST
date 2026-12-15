@@ -36,10 +36,17 @@ SD_FLOOR = 0.02           # m; floor on the per-window std so near-flat windows 
 RECON_BATCH = 2048        # windows per model call during reconstruction
 
 
+CONTEXT_FRACTION = 0.25   # visible context required on EACH side of a gap, as a fraction
+                          # of the window. 0.125 = original (gaps up to ~75% of the window);
+                          # 0.25 = gaps up to ~50% of the window (easier task, more iterations).
+# Runs with a non-default CONTEXT_FRACTION save into a subfolder (e.g. .../dense1820_L2R/ctx25/)
+RUN_SUBDIR = "" if CONTEXT_FRACTION == 0.125 else f"ctx{int(round(CONTEXT_FRACTION * 100))}"
+
+
 def context_for(window_size):
     """Observed points required on EACH side of a gap inside a window.
     The largest gap a window can fill is window_size - 2 * context_for(window_size)."""
-    return max(2, int(window_size) // 8)
+    return max(2, int(int(window_size) * CONTEXT_FRACTION))
 
 
 def max_gap_for(window_size):
@@ -1334,6 +1341,10 @@ if __name__ == "__main__":
 
     modelsavepath = os.path.join(base_dir, f"data/trained_models/{run_name}/dense1820_L2R/")
     savepath = os.path.join(base_dir, f"data/testingtime1/{run_name}/dense1820_L2R/")
+
+    # CONTEXT_FRACTION runs save into their own subfolder so the original outputs are kept
+    modelsavepath = os.path.join(modelsavepath, RUN_SUBDIR)
+    savepath = os.path.join(savepath, RUN_SUBDIR)
     transect_1702827001820_path = os.path.join(base_dir, "data/DEMs/1702827001820/Transects/alongshore_transects.mat")
 
     ds_full_1820, ds_lower_1820 = build_datasets(transect_1702827001820_path)
