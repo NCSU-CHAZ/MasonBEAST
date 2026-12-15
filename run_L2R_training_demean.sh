@@ -1,4 +1,3 @@
-cat > run_demean_cpu.sh <<'EOF'
 #!/bin/bash
 #SBATCH --job-name=L2R_MAE_demean_CPU
 #SBATCH --mail-user=bagaenzl@ncsu.edu
