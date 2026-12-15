@@ -1225,6 +1225,126 @@ def load_split(path):
     return s["train_cols"], s["val_cols"], s["test_cols"]
 
 
+# ---------------------------------------------------------------------------
+# MATLAB-style per-iteration plot of one transect (added by add_matlab_style_iteration_plots.py)
+# ---------------------------------------------------------------------------
+SAMPLE_TRANSECT_Y = 7.3      # transect used for the per-iteration videos and MATLAB-style plots
+MSTYLE_DXY = 0.2             # m per cross-shore index
+MSTYLE_FRAME_DT = 0.5        # s per survey
+MSTYLE_BEACH_WINDOW = 600    # frames in 5 min (moving min, then moving mean), as in MATLAB
+MSTYLE_X_BEACH = (2.0, 44.0) # brown beach line drawn between these cross-shore positions (m)
+MSTYLE_X_WATER = 14.0        # blue water line drawn from here seaward (m)
+MSTYLE_XLIM = (0, 100)
+MSTYLE_YLIM = (0, 4.5)       # set to None to fit the data
+MSTYLE_RC = {
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "Times", "Nimbus Roman", "Nimbus Roman No9 L",
+                   "Liberation Serif", "STIXGeneral", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+}
+
+
+def _transect_y(name):
+    m = re.search(r"y([-+]?\d+\.?\d*)", str(name))
+    return float(m.group(1)) if m else float("nan")
+
+
+def pick_sample_transect(ids):
+    """Transect closest to SAMPLE_TRANSECT_Y (falls back to the first one)."""
+    ids = list(ids)
+    ys = np.array([_transect_y(t) for t in ids], dtype=float)
+    if np.all(np.isnan(ys)):
+        return ids[0]
+    return ids[int(np.nanargmin(np.abs(ys - SAMPLE_TRANSECT_Y)))]
+
+
+def plot_iteration_matlab_style(ds_full, recon_m, transect_id, train_cols, iteration, window_size, savepath):
+    """
+    ds_full : full profiles in metres (all transects, all surveys)
+    recon_m : reconstructed lower beach in metres after this iteration (training surveys)
+    """
+    import logging
+    logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+    out_dir = os.path.join(savepath, f"matlab_style_{transect_id}")
+    os.makedirs(out_dir, exist_ok=True)
+
+    full = ds_full.xs(transect_id)                       # rows 0..N-1, every survey, m
+    n_rows = full.shape[0]
+    x = np.arange(n_rows) * MSTYLE_DXY
+    # beach surface from the full time series: moving min over time, then moving mean
+    w = MSTYLE_BEACH_WINDOW
+    zbeach = (full.T.rolling(w, center=True, min_periods=1).min()
+                  .rolling(w, center=True, min_periods=1).mean().T)
+
+    rec = recon_m.xs(transect_id)
+    rows = rec.index.to_numpy().astype(int)
+    order = {c: i for i, c in enumerate(full.columns)}
+    cols = sorted([c for c in train_cols if c in rec.columns], key=lambda c: order.get(c, 0))
+    if not cols:
+        return
+
+    ixon = int(np.argmin(np.abs(x - MSTYLE_X_BEACH[0])))
+    ix = int(np.argmin(np.abs(x - MSTYLE_X_BEACH[1])))
+    ixtran = int(np.argmin(np.abs(x - MSTYLE_X_WATER)))
+
+    def frame(col):
+        obs = full[col].to_numpy(dtype=float)
+        rfull = obs.copy()
+        rfull[rows] = rec[col].to_numpy(dtype=float)
+        filled = np.isnan(obs) & ~np.isnan(rfull)
+        edge = filled | np.r_[filled[1:], False] | np.r_[False, filled[:-1]]
+        pink = np.where(edge & ~np.isnan(rfull), rfull, np.nan)
+        beach = np.full(n_rows, np.nan)
+        beach[ixon:ix + 1] = zbeach[col].to_numpy(dtype=float)[ixon:ix + 1]
+        water = np.full(n_rows, np.nan)
+        water[ixtran:] = obs[ixtran:]
+        return beach, water, pink, int(filled.sum())
+
+    def title(col):
+        return rf"$yloc$ = {_transect_y(transect_id):g} m, $t$ = {int(order[col]) * MSTYLE_FRAME_DT:g} s"
+
+    with plt.rc_context(MSTYLE_RC):
+        fig, ax = plt.subplots(figsize=(10, 3))
+        fig.patch.set_facecolor("w")
+        lb, = ax.plot([], [], lw=3, color=(148 / 256, 116 / 256, 27 / 256), label="Beach")
+        lw_, = ax.plot([], [], lw=3, color="b", label="Water (observed)")
+        lp, = ax.plot([], [], lw=3, color="#FF1493", label="MAE fill")
+        ax.set_xlim(*MSTYLE_XLIM)
+        if MSTYLE_YLIM is not None:
+            ax.set_ylim(*MSTYLE_YLIM)
+        ax.set_xlabel("Cross-Shore (m)", fontsize=18)
+        ax.set_ylabel("Elevation (m)", fontsize=18)
+        ax.tick_params(direction="in", labelsize=14)
+        ax.legend(loc="upper right", fontsize=11, frameon=False, ncol=3)
+        ttl = ax.set_title("", fontsize=20)
+
+        def update(k):
+            b, wtr, p, _ = frame(cols[k])
+            lb.set_data(x, b)
+            lw_.set_data(x, wtr)
+            lp.set_data(x, p)
+            ttl.set_text(title(cols[k]))
+            return lb, lw_, lp, ttl
+
+        if MSTYLE_YLIM is None:
+            allv = np.concatenate([np.concatenate(frame(c)[:3]) for c in cols])
+            allv = allv[~np.isnan(allv)]
+            if allv.size:
+                ax.set_ylim(allv.min() - 0.1, allv.max() + 0.1)
+
+        tag = f"iteration{iteration}_w{window_size}"
+        anim = FuncAnimation(fig, update, frames=len(cols), interval=500, blit=False)
+        anim.save(os.path.join(out_dir, f"{tag}.gif"), writer="pillow", fps=2)
+
+        counts = [frame(c)[3] for c in cols]
+        best = cols[int(np.argmax(counts))]
+        update(cols.index(best))
+        fig.savefig(os.path.join(out_dir, f"{tag}_t{int(order[best]) * MSTYLE_FRAME_DT:g}s.png"),
+                    dpi=200, bbox_inches="tight")
+        plt.close(fig)
+    print(f"-> MATLAB-style plots for {transect_id} (iteration {iteration}) saved to {out_dir}")
+
+
 def train_MAE(
     ds,
     ds_full,
@@ -1378,7 +1498,7 @@ def train_MAE(
         }
 
         if make_videos:
-            sample_transect_id = reconstructed_df.index.get_level_values(0).unique()[0]
+            sample_transect_id = pick_sample_transect(reconstructed_df.index.get_level_values(0).unique())
             print(f"video of reconstruction at sample transect {sample_transect_id}")
             save_stage_video_animation(
                 orig_df=ds_full[train_cols].xs(sample_transect_id),
@@ -1391,6 +1511,11 @@ def train_MAE(
                 recon_df=reconstructed_df.xs(sample_transect_id),
                 window_size=current_window_size, stage_dir=savepath, interval=500, include_dune=False,
                 filename_prefix=f'tran_{sample_transect_id}_lower_beach'
+            )
+            plot_iteration_matlab_style(
+                ds_full=ds_full, recon_m=denormalize(reconstructed_df, norm_stats), transect_id=sample_transect_id,
+                train_cols=train_cols, iteration=iteration,
+                window_size=current_window_size, savepath=savepath
             )
 
         current_dataset = reconstructed_df
