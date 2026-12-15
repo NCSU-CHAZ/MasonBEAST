@@ -31,6 +31,3 @@ echo "Job $SLURM_JOB_ID started on $(hostname) at $(date)"
 python -u MAE_HPC_L2R_demean.py
 conda deactivate
 echo "Job finished at $(date)"
-EOF
-mkdir -p logs
-sbatch run_demean_cpu.sh
