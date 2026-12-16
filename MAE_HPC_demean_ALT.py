@@ -1147,7 +1147,7 @@ MSTYLE_BEACH_WINDOW = 600    # frames in 5 min (moving min, then moving mean), a
 MSTYLE_X_BEACH = (2.0, 44.0) # brown beach line drawn between these cross-shore positions (m)
 MSTYLE_X_WATER = 14.0        # blue water line drawn from here seaward (m)
 MSTYLE_XLIM = (0, 100)
-MSTYLE_YLIM = (1, 4)       # set to None to fit the data
+MSTYLE_YLIM = (1, 4.5)       # set to None to fit the data
 MSTYLE_RC = {
     "font.family": "sans-serif",
     "font.sans-serif": ["Aptos", "DejaVu Sans"], "font.serif": ["Times New Roman", "Times", "Nimbus Roman", "Nimbus Roman No9 L",

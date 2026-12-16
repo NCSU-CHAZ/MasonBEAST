@@ -41,7 +41,7 @@ DXY = 0.2              # m per cross-shore index (MATLAB gridX = 0:0.2:110)
 FRAME_DT = 0.5         # s per survey timestep
 DUNE_CUTOFF_IDX = 200  # MAE works on cross-shore index >= 200 (x >= 40 m)
 XLIM = (0, 100)        # as in the MATLAB timestep plots
-YLIM = (1, 4)        # as in the MATLAB plots; use --ylim auto to let it fit the data
+YLIM = (1, 4.5)        # as in the MATLAB plots; use --ylim auto to let it fit the data
 LW = 3
 BLUE = "b"
 PINK = "#FF1493"
