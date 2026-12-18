@@ -1207,9 +1207,9 @@ def plot_iteration_matlab_style(ds_full, recon_m, transect_id, train_cols, itera
         edge = filled | np.r_[filled[1:], False] | np.r_[False, filled[:-1]]
         pink = np.where(edge & ~np.isnan(rfull), rfull, np.nan)
         beach = np.full(n_rows, np.nan)
-        beach[ixon:ix + 1] = zbeach[col].to_numpy(dtype=float)[ixon:ix + 1]; beach[np.isnan(obs)] = np.nan   # keep this survey's gaps
+        beach[:LOWER_BEACH_START + 1] = obs[:LOWER_BEACH_START + 1]   # beach: this survey up to index 200 (gaps kept)
         water = np.full(n_rows, np.nan)
-        water[ixtran:] = obs[ixtran:]
+        water[LOWER_BEACH_START:] = obs[LOWER_BEACH_START:]   # water: index 200 seaward
         return beach, water, pink, int(filled.sum())
 
     def title(col):
