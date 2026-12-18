@@ -19,12 +19,15 @@ Outputs (in --out, default <base>/direction_comparison/):
   surveys_ranked.csv               every transect/survey ranked by mean spread
   profiles_most_disagree/          MATLAB-style plots of the surveys where the runs differ most
   profiles_most_agree/             ... and where they agree most
+  gifs/<transect>.gif              (with --gif) every training survey of a transect, in time order
 No TensorFlow needed: runs on a login node.
 
 Usage:
   python compare_directions.py
   python compare_directions.py --top 10 --ylim auto
   python compare_directions.py --runs L2R=/path/a R2L=/path/b ALT=/path/c
+  python compare_directions.py --gif transect_y7.3          # GIF for one transect
+  python compare_directions.py --gif                        # GIFs for every transect (slower)
 """
 import argparse
 import logging
@@ -118,6 +121,62 @@ def plot_profile(full_t, recs, t_name, col, spread_val, out_png, ylim):
     plt.close(fig)
 
 
+def make_gif(full_t, rows_lower, recs, names, cols, t_name, out_gif, ylim, fps=2):
+    """Animate one transect through the training surveys (time order), MATLAB style.
+    recs: (n_runs, n_lower_rows, n_surveys) reconstructed values; rows_lower: their cross-shore rows."""
+    from matplotlib.animation import FuncAnimation
+    obs_all = full_t[cols].to_numpy(dtype=float)              # (n_rows, n_surveys)
+    n = obs_all.shape[0]
+    x = np.arange(n) * DXY
+
+    def frame_data(k):
+        obs = obs_all[:, k]
+        beach = np.full(n, np.nan); beach[:SPLIT_IDX + 1] = obs[:SPLIT_IDX + 1]
+        water = np.full(n, np.nan); water[SPLIT_IDX:] = obs[SPLIT_IDX:]
+        fills, vals = [], []
+        for r in range(len(names)):
+            full_rec = obs.copy()
+            full_rec[rows_lower] = recs[r, :, k]
+            filled = np.isnan(obs) & ~np.isnan(full_rec)
+            edge = filled | np.r_[filled[1:], False] | np.r_[False, filled[:-1]]
+            fills.append(np.where(edge & ~np.isnan(full_rec), full_rec, np.nan))
+            vals.append(np.where(filled, full_rec, np.nan))
+        v = np.array(vals)
+        common = ~np.isnan(v).any(0)
+        spread = (np.nanmax(v[:, common], 0) - np.nanmin(v[:, common], 0)).mean() if common.any() else np.nan
+        return beach, water, fills, spread
+
+    fig, ax = plt.subplots(figsize=(10, 3.4))
+    lb, = ax.plot([], [], color=BEACH, lw=3, label="Beach (observed)")
+    lw_, = ax.plot([], [], color=WATER, lw=3, label="Water (observed)")
+    lf = [ax.plot([], [], color=COLORS[d], lw=FILL_LW.get(d, 2.2), label=f"{d} fill", zorder=3)[0] for d in names]
+    ax.set_xlim(0, 100)
+    if ylim is not None:
+        ax.set_ylim(*ylim)
+    else:
+        v = obs_all[~np.isnan(obs_all)]
+        ax.set_ylim(v.min() - 0.1, v.max() + 0.1)
+    ax.set_xlabel("Cross-Shore (m)", fontsize=16)
+    ax.set_ylabel("Elevation (m)", fontsize=16)
+    ax.tick_params(direction="in", labelsize=13)
+    ax.legend(loc="upper right", fontsize=10, frameon=False, ncol=5)
+    ttl = ax.set_title(rf"$yloc$ = 0 m, $t$ = 0 s  |  spread 0.0 cm", fontsize=17)
+    fig.tight_layout()   # GIF frames are not cropped like PNGs, so make room for labels here
+
+    def update(k):
+        beach, water, fills, spread = frame_data(k)
+        lb.set_data(x, beach); lw_.set_data(x, water)
+        for line, f in zip(lf, fills):
+            line.set_data(x, f)
+        sp = f"spread {spread * 100:.1f} cm" if np.isfinite(spread) else "no common fills"
+        ttl.set_text(rf"$yloc$ = {y_of(t_name):g} m, $t$ = {int(cols[k]) * FRAME_DT:g} s  |  {sp}")
+        return [lb, lw_, ttl] + lf
+
+    anim = FuncAnimation(fig, update, frames=len(cols), interval=1000 / fps, blit=False)
+    anim.save(out_gif, writer="pillow", fps=fps, dpi=100)
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", nargs="*", default=None, help="NAME=folder for each run (default: L2R/R2L/ALT run folders)")
@@ -125,6 +184,9 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--top", type=int, default=6, help="profiles to plot for most-disagree and most-agree")
     ap.add_argument("--ylim", nargs="*", default=["1", "4.5"], help="two numbers or 'auto'")
+    ap.add_argument("--gif", nargs="*", default=None,
+                    help="make a GIF per transect: give transect names, or no names for every transect")
+    ap.add_argument("--fps", type=float, default=2.0, help="GIF frames per second (default 2, as in MATLAB)")
     args = ap.parse_args()
     runs = dict(r.split("=", 1) for r in args.runs) if args.runs else RUN_DIRS
     ylim = None if args.ylim[0].lower() == "auto" else (float(args.ylim[0]), float(args.ylim[1]))
@@ -270,6 +332,19 @@ def main():
             recs = {d: (xs[rt], R[k][rt, c_i]) for k, d in enumerate(names)}
             plot_profile(full[str(t)], recs, t, c, r["mean_spread_m"],
                          os.path.join(d_out, f"{t}_t{int(c) * FRAME_DT:g}s.png"), ylim)
+    if args.gif is not None:
+        all_t = sorted(pd.unique(tnames), key=y_of, reverse=True)
+        want = [t for t in all_t if (not args.gif) or str(t) in set(args.gif)]
+        missing = set(args.gif or []) - {str(t) for t in want}
+        if missing:
+            print(f"Not in the comparison (skipped): {sorted(missing)}")
+        g_out = os.path.join(out, "gifs")
+        os.makedirs(g_out, exist_ok=True)
+        for t in want:
+            rt = np.where(tnames == t)[0]
+            make_gif(full[str(t)], xs[rt], R[:, rt, :], names, cols, t,
+                     os.path.join(g_out, f"{t}.gif"), ylim, fps=args.fps)
+            print(f"  GIF: {os.path.join(g_out, str(t) + '.gif')} ({len(cols)} frames)")
     print(f"Done. Figures in {out}")
 
 
